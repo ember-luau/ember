@@ -65,11 +65,13 @@ trap 'rm -rf "$work"' EXIT
 echo "Downloading embr $version ($asset)"
 curl -fsSL --retry 3 -o "$work/$asset" "$base/download/v$version/$asset"
 
+# The file goes in on stdin. With a path that holds a backslash, as
+# RUNNER_TEMP does on Windows, sha256sum puts a backslash before the hash.
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{ print $1 }'
+    sha256sum < "$1" | awk '{ print $1 }'
   else
-    shasum -a 256 "$1" | awk '{ print $1 }'
+    shasum -a 256 < "$1" | awk '{ print $1 }'
   fi
 }
 
