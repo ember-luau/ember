@@ -271,7 +271,7 @@ fn print_instructions(started: &Started) {
 /** opens `url` in the browser, best effort. over SSH, or on a Linux box
 with no display, the browser would open on the wrong screen or not at
 all, so embr only prints the link. a failure leaves the printed link. */
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let remote = ["SSH_CONNECTION", "SSH_TTY"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
@@ -368,14 +368,14 @@ fn from_toml(text: &str) -> Option<Credentials> {
 /** Keep the token file owner-only. No-op on Windows, where the profile
 directory's ACL already restricts it. */
 #[cfg(unix)]
-fn restrict_permissions(path: &Path) -> Result<(), Error> {
+pub(crate) fn restrict_permissions(path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> Result<(), Error> {
+pub(crate) fn restrict_permissions(_path: &Path) -> Result<(), Error> {
     Ok(())
 }
 

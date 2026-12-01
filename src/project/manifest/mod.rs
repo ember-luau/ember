@@ -137,6 +137,56 @@ pub struct Manifest {
     /// what `embr studio open` opens in Roblox Studio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub studio: Option<Studio>,
+    /** the other registries that `embr publish` sends each version to, see
+    [`Mirror`] and [`crate::registry::mirror`]. the key is `wally`, `pesde`
+    or `forest`. the table ships, so the registry can show where else the
+    package is. additive: an older embr ignores it. */
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mirrors: BTreeMap<String, Mirror>,
+}
+
+/** A `[mirrors]` entry: `wally = true`, or a table when the package has
+another name there or goes to another index of that kind.
+
+```toml
+[mirrors]
+wally = true
+pesde = { name = "acme/my_lib" }
+```
+*/
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Mirror {
+    On(bool),
+    Table {
+        /** the package's name on the mirror. without it embr writes the
+        Ember name in the mirror's spelling: `-` for Wally, `_` for pesde. */
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// the URL of the mirror's index, for a registry that is not the public one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<String>,
+    },
+}
+
+impl Mirror {
+    pub fn is_on(&self) -> bool {
+        !matches!(self, Mirror::On(false))
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Mirror::Table { name, .. } => name.as_deref(),
+            Mirror::On(_) => None,
+        }
+    }
+
+    pub fn index(&self) -> Option<&str> {
+        match self {
+            Mirror::Table { index, .. } => index.as_deref(),
+            Mirror::On(_) => None,
+        }
+    }
 }
 
 /** A `[scripts]` entry: one shell command, or several to run at once.
@@ -291,7 +341,7 @@ pub enum Visibility {
     Private,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Target {
     pub environment: Environment,
     /** entry point, e.g. "src/init.luau". not needed when `workspace` is set,
@@ -1397,6 +1447,16 @@ impl Manifest {
     fn validate(&self) -> Result<(), Error> {
         for target in &self.targets {
             target.check_requires()?;
+        }
+        if let Some(key) = self
+            .mirrors
+            .keys()
+            .find(|key| !crate::registry::mirror::KEYS.contains(&key.as_str()))
+        {
+            return Err(Error::ManifestInvalid(format!(
+                "[mirrors] has the key '{key}'; embr mirrors to {}",
+                crate::registry::mirror::KEYS.join(", ")
+            )));
         }
         /* embr prints these names, and a script name comes before the
         command it runs. a carriage return or an escape sequence in one

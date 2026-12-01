@@ -126,7 +126,7 @@ fn retarget_string_requires(
 rest of the file byte for byte. None = nothing matched, and that path
 allocates nothing, which matters because this runs over every file of every
 package. */
-fn map_string_requires(
+pub(crate) fn map_string_requires(
     source: &str,
     map: impl Fn(&str) -> Option<String>,
 ) -> Option<(String, usize)> {

@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::net::{auth, provenance, registry};
+use crate::net::{auth, mirror as mirror_net, provenance, registry};
 use crate::project::hooks::{self, Lifecycle};
 use crate::project::manifest::{
     DEFAULT_INDEX_NAME, DEFAULT_INDEX_URL, Dependency, Manifest, Target, check_channel, highlight,
@@ -8,10 +8,10 @@ use crate::project::manifest::{
 use crate::project::package;
 use crate::project::workspace::{self, Workspace};
 use crate::registry::index::git::Reference;
-use crate::registry::{local, pack};
+use crate::registry::{local, mirror, pack};
 use crate::ui;
 use clap::Args;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
@@ -34,6 +34,12 @@ pub struct PublishArgs {
     /// Print what was published as one JSON document on stdout
     #[arg(long)]
     pub json: bool,
+    /// Send nothing to the registries under [mirrors]
+    #[arg(long, conflicts_with = "mirrors_only")]
+    pub no_mirrors: bool,
+    /// Send the version to the registries under [mirrors] only; Ember has it already
+    #[arg(long, conflicts_with_all = ["local", "channel", "notes"])]
+    pub mirrors_only: bool,
 }
 
 pub fn run(args: PublishArgs) -> Result<(), Error> {
@@ -242,6 +248,16 @@ fn publish_project(
         _ => version,
     };
 
+    /* a workspace member goes out in this same run, so a mirror may not
+    have it when embr looks for the dependencies there */
+    let members: BTreeSet<String> = manifest
+        .dependencies
+        .iter()
+        .chain(&manifest.peer_dependencies)
+        .filter(|(_, dependency)| matches!(dependency, Dependency::Workspace { .. }))
+        .map(|(alias, _)| alias.clone())
+        .collect();
+
     /* workspace deps become registry ones in the archive's manifest,
     the on-disk ember.toml is never touched */
     convert_workspace_dependencies(&mut manifest, root)?;
@@ -258,24 +274,71 @@ fn publish_project(
         .filter(|target| ids.contains(&target.id()))
         .collect();
     let count = targets.len();
+
+    /* the mirrors. each archive is packed and each token is found here,
+    before the Ember upload: no registry takes a version back, so what can
+    fail must fail while nothing is out. `embr pack` writes Ember archives
+    alone */
+    let mut uploads = Vec::new();
+    let mut tokens = BTreeMap::new();
+    if !args.local && !args.no_mirrors && !super::pack::active() {
+        let registries = mirror::registries(&manifest)?;
+        if registries.is_empty() && args.mirrors_only {
+            return Err(Error::Mirror {
+                registry: "another registry".to_string(),
+                reason: format!("{package_name} has no [mirrors] table in ember.toml"),
+            });
+        }
+        // a target whose build failed has nothing to pack; its own publish says so
+        let built: Vec<Target> = targets
+            .iter()
+            .filter(|target| {
+                target
+                    .language
+                    .builder()
+                    .is_none_or(|program| !matches!(builds.get(program), Some(Err(_))))
+            })
+            .cloned()
+            .collect();
+        let (packed, lines) = mirror::prepare(root, &mut manifest, &built, &registries, &members)?;
+        for line in lines {
+            println!("{line}");
+        }
+        uploads = packed;
+        if !args.dry_run {
+            for registry in &registries {
+                tokens.insert(registry.kind.key(), mirror_net::token(registry)?);
+            }
+        }
+    }
+
     let mut token: Option<String> = None;
     let mut failed = Vec::new();
+    let mut mirrors_failed = Vec::new();
+    let package = format!("{package_name}@{version}");
     for target in targets {
         let id = target.id();
         /* the archive's ember.toml holds this one target as a plain
         [target] table, which is all the registry accepts */
         manifest.targets = vec![target];
-        let result = publish_target(
-            root,
-            &manifest,
-            &builds,
-            &format!("{package_name}@{version}"),
-            args,
-            oidc_token,
-            &mut token,
-        );
+        let result = if args.mirrors_only {
+            Ok(
+                serde_json::json!({ "name": package_name, "version": version.to_string(), "target": id }),
+            )
+        } else {
+            publish_target(
+                root, &manifest, &builds, &package, args, oidc_token, &mut token,
+            )
+        };
         match result {
-            Ok(record) => published.push(record),
+            Ok(mut record) => {
+                let sent =
+                    send_mirrors(&uploads, &id, &package, args, &tokens, &mut mirrors_failed);
+                if !sent.is_empty() {
+                    record["mirrors"] = sent.into();
+                }
+                published.push(record);
+            }
             // one target fails the way a single publish always has
             Err(error) if count == 1 => return Err(error),
             Err(error) => {
@@ -286,7 +349,7 @@ fn publish_project(
     }
 
     let mut notes_sent = Ok(());
-    if !args.dry_run && failed.len() < count {
+    if !args.dry_run && !args.mirrors_only && failed.len() < count {
         // a name with no scope is how `embr add` finds a local package
         let (_, short_name) = split_package_name(&package_name)?;
         let name = if args.local {
@@ -312,7 +375,65 @@ fn publish_project(
         }
         return Err(Error::TargetPublishFailed(failed));
     }
-    notes_sent
+    notes_sent?;
+    if !mirrors_failed.is_empty() {
+        return Err(Error::MirrorFailed(mirrors_failed));
+    }
+    Ok(())
+}
+
+/** sends each mirror archive that is made from the target `id`, after
+Ember took that target. a mirror that fails does not stop the others: its
+name goes to `failed`, and the run ends with an error that names the way
+to send it again. gives the entries for `--json`. */
+fn send_mirrors(
+    uploads: &[mirror::Upload],
+    id: &str,
+    package: &str,
+    args: &PublishArgs,
+    tokens: &BTreeMap<&'static str, String>,
+    failed: &mut Vec<String>,
+) -> Vec<serde_json::Value> {
+    let mut sent = Vec::new();
+    for upload in uploads.iter().filter(|upload| upload.source == id) {
+        let key = upload.registry.kind.key();
+        let (name, slot) = (&upload.registry.name, upload.slot);
+        let version = package.rsplit_once('@').map_or("", |(_, version)| version);
+        let status = if args.dry_run {
+            println!(
+                "Would mirror {package} to {key} as {name}@{version} ({slot}), {} bytes",
+                upload.archive.len()
+            );
+            "dry-run"
+        } else {
+            let result = ui::with_spinner(&format!("Uploading to {key}"), || {
+                mirror_net::publish(&upload.registry, &tokens[key], &upload.archive)
+            });
+            match result {
+                Ok(true) => {
+                    ui::print_success(&format!("Mirrored {package} to {key} as {name} ({slot})"));
+                    "published"
+                }
+                Ok(false) => {
+                    println!("{key} has {name}@{version} ({slot}) already");
+                    "exists"
+                }
+                Err(error) => {
+                    ui::print_error(&error.to_string());
+                    failed.push(format!("{key} ({slot})"));
+                    "failed"
+                }
+            }
+        };
+        sent.push(serde_json::json!({
+            "registry": key,
+            "name": name,
+            "slot": slot,
+            "bytes": upload.archive.len(),
+            "status": status,
+        }));
+    }
+    sent
 }
 
 /** sends the `--notes` text for a version that this run published. the
@@ -1456,6 +1577,8 @@ mod tests {
                     channel: None,
                     notes: None,
                     json: false,
+                    no_mirrors: false,
+                    mirrors_only: false,
                 },
                 None,
                 &mut None,
@@ -1522,6 +1645,8 @@ mod tests {
                 channel: None,
                 notes: None,
                 json: false,
+                no_mirrors: false,
+                mirrors_only: false,
             },
             None,
             &mut None,

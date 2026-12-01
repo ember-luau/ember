@@ -54,6 +54,8 @@ pub fn run(args: PackArgs) -> Result<(), Error> {
         json: false,
         channel: None,
         notes: None,
+        no_mirrors: true,
+        mirrors_only: false,
     });
     let sink = SINK.lock().unwrap_or_else(PoisonError::into_inner).take();
     result?;
@@ -65,6 +67,13 @@ pub fn run(args: PackArgs) -> Result<(), Error> {
         println!("Nothing to pack");
     }
     Ok(())
+}
+
+/// whether `embr pack` runs, which sends nothing anywhere.
+pub(crate) fn active() -> bool {
+    SINK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
 }
 
 /** takes `archive`, the packed target `id` of `manifest`, when `embr pack`

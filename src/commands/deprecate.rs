@@ -1,7 +1,8 @@
-use crate::commands::yank::{as_owner, target_id};
+use crate::commands::yank::{as_owner, mirrors_of, target_id};
 use crate::error::Error;
-use crate::net::registry;
+use crate::net::{mirror as mirror_net, registry};
 use crate::project::manifest::split_package_name;
+use crate::registry::mirror;
 use crate::ui;
 use clap::Args;
 
@@ -94,6 +95,37 @@ pub fn run(args: DeprecateArgs) -> Result<(), Error> {
                 "It still installs. Each install prints the reason and says to use {replacement}."
             ),
             None => println!("It still installs. Each install prints the reason."),
+        }
+    }
+
+    // Ember has the change by now, so a mirror that fails is the error of the run
+    let (_, registries) = mirrors_of(name)?;
+    for registry in &registries {
+        let key = registry.kind.key();
+        if registry.kind == mirror::Kind::Wally {
+            if !args.undo {
+                println!("Wally has no deprecation, so {name} stays there as it is");
+            }
+            continue;
+        }
+        if version.is_some() {
+            println!("{key} deprecates a whole package only, so {what} stays there as it is");
+            continue;
+        }
+        let said = match (reason, &replacement) {
+            (Some(reason), Some(replacement)) => Some(format!("{reason} Use {replacement}.")),
+            (Some(reason), None) => Some(reason.to_string()),
+            (None, _) => None,
+        };
+        let token = mirror_net::token(registry)?;
+        let changed = ui::with_spinner(&format!("Contacting {key}"), || {
+            mirror_net::deprecate(registry, &token, said.as_deref())
+        })?;
+        let there = format!("{} on {key}", registry.name);
+        match (changed, args.undo) {
+            (true, false) => ui::print_success(&format!("Deprecated {there}")),
+            (true, true) => ui::print_success(&format!("{there} is no longer deprecated")),
+            (false, _) => println!("{there} was so already"),
         }
     }
     Ok(())
