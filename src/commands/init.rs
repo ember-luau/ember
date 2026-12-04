@@ -615,6 +615,7 @@ fn package_manifest(
         tools: Default::default(),
         scripts: Default::default(),
         studio: Default::default(),
+        mirrors: Default::default(),
     }
 }
 

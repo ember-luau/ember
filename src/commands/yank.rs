@@ -1,6 +1,7 @@
 use crate::error::Error;
-use crate::net::{auth, registry};
-use crate::project::manifest::{Environment, split_package_name};
+use crate::net::{auth, mirror as mirror_net, registry};
+use crate::project::manifest::{Environment, Manifest, Target, split_package_name};
+use crate::registry::mirror;
 use crate::ui;
 use clap::Args;
 
@@ -46,7 +47,60 @@ pub fn run(args: YankArgs) -> Result<(), Error> {
         ui::print_success(&format!("Yanked {what}"));
         println!("New installs skip it. Projects whose ember.lock pins it keep it.");
     }
+
+    // Ember has the yank by now, so a mirror that fails is the error of the run
+    let (own_targets, registries) = mirrors_of(name)?;
+    for registry in &registries {
+        let key = registry.kind.key();
+        if registry.kind == mirror::Kind::Wally {
+            if !args.undo {
+                println!("Wally has no yank, so {name}@{version} stays there as it is");
+            }
+            continue;
+        }
+        let targets = match &target {
+            Some(id) => mirror::pesde_targets(&own_targets, id)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => vec![None],
+        };
+        if targets.is_empty() {
+            println!("{what} owns no target on {key}");
+            continue;
+        }
+        let token = mirror_net::token(registry)?;
+        for pesde_target in targets {
+            let changed = ui::with_spinner(&format!("Contacting {key}"), || {
+                mirror_net::yank(registry, &token, &version, pesde_target, args.undo)
+            })?;
+            let there = format!(
+                "{}@{version} ({}) on {key}",
+                registry.name,
+                pesde_target.unwrap_or("each target")
+            );
+            match (changed, args.undo) {
+                (true, false) => ui::print_success(&format!("Yanked {there}")),
+                (true, true) => ui::print_success(&format!("Restored {there}")),
+                (false, _) => println!("{there} was so already"),
+            }
+        }
+    }
     Ok(())
+}
+
+/** the mirrors of the package `name`, when the project in this folder is
+that package, with its targets. a yank can run in any folder, and only
+the package's own ember.toml says where its mirrors are. a package that
+goes to no mirror, such as a private one, has none. */
+pub(crate) fn mirrors_of(name: &str) -> Result<(Vec<Target>, Vec<mirror::Registry>), Error> {
+    match Manifest::load() {
+        Ok(manifest) if manifest.name() == Some(name) => {
+            let registries = mirror::holders(&manifest)?;
+            Ok((manifest.targets().to_vec(), registries))
+        }
+        _ => Ok((Vec::new(), Vec::new())),
+    }
 }
 
 /** the target ID that `--target` or the hidden `--environment` names. an ID

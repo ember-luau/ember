@@ -712,6 +712,7 @@ mod tests {
             tools: _,
             scripts: _,
             studio: _,
+            mirrors: _,
         } = manifest;
         if let Some(package) = package {
             let Package {

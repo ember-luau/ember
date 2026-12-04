@@ -13,6 +13,9 @@ pub const VERSION_HEADER: &str = "0.3.2";
 #[derive(Deserialize)]
 pub struct Config {
     pub api: String,
+    /// the GitHub OAuth app whose tokens the registry takes for a publish.
+    #[serde(default)]
+    pub github_oauth_id: Option<String>,
 }
 
 /** One JSON line of a wally index package file. Dev-dependencies aren't

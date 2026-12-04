@@ -126,7 +126,7 @@ fn retarget_string_requires(
 rest of the file byte for byte. None = nothing matched, and that path
 allocates nothing, which matters because this runs over every file of every
 package. */
-fn map_string_requires(
+pub(crate) fn map_string_requires(
     source: &str,
     map: impl Fn(&str) -> Option<String>,
 ) -> Option<(String, usize)> {
@@ -145,18 +145,20 @@ fn map_string_requires(
             b'-' if bytes.get(position + 1) == Some(&b'-') => {
                 position = skip_comment(bytes, position);
             }
-            b'"' | b'\'' => position = skip_short_string(bytes, position),
+            b'"' | b'\'' | b'`' => position = skip_short_string(bytes, position),
             b'[' if long_bracket_level(bytes, position).is_some() => {
                 position = skip_long_string(bytes, position);
             }
             _ => {
-                if at_word(bytes, position, b"require")
+                if at_require(bytes, position)
                     && let Some((start, end)) = string_argument(bytes, position + "require".len())
                 {
                     if let Some(path) = map(&source[start..end]) {
                         spliced.push((start, end, path));
                     }
-                    position = end;
+                    /* past the closing quote. on it, the next pass reads it
+                    as an opening quote and skips the next require of the line */
+                    position = end + 1;
                     continue;
                 }
                 // step whole identifiers so "myrequire" can't half-match
@@ -186,14 +188,14 @@ fn map_string_requires(
 }
 
 /** the byte range of the string literal a require was called with, from
-just past the `require` word. None for any other argument shape, and for
-a literal carrying escapes, whose bytes are not ours to reinterpret. */
+just past the `require` word: `require("x")`, or `require "x"` with no
+parentheses. None for any other argument shape, and for a literal carrying
+escapes, whose bytes are not ours to reinterpret. */
 fn string_argument(bytes: &[u8], mut position: usize) -> Option<(usize, usize)> {
     position = skip_ws(bytes, position);
-    if bytes.get(position) != Some(&b'(') {
-        return None;
+    if bytes.get(position) == Some(&b'(') {
+        position = skip_ws(bytes, position + 1);
     }
-    position = skip_ws(bytes, position + 1);
     let quote = *bytes.get(position)?;
     if quote != b'"' && quote != b'\'' {
         return None;
@@ -384,14 +386,14 @@ fn find_chains(source: &str, context: &FileContext) -> Vec<(usize, usize, String
             b'-' if bytes.get(position + 1) == Some(&b'-') => {
                 position = skip_comment(bytes, position);
             }
-            b'"' | b'\'' => {
+            b'"' | b'\'' | b'`' => {
                 position = skip_short_string(bytes, position);
             }
             b'[' if long_bracket_level(bytes, position).is_some() => {
                 position = skip_long_string(bytes, position);
             }
             _ => {
-                if at_word(bytes, position, b"require")
+                if at_require(bytes, position)
                     && let Some((end, path)) =
                         parse_chain(source, position + "require".len(), context, &bindings)
                 {
@@ -732,6 +734,50 @@ fn at_word(bytes: &[u8], position: usize, word: &[u8]) -> bool {
         && bytes
             .get(position + word.len())
             .is_none_or(|next| !is_ident_byte(*next))
+}
+
+/** true when the global `require` sits at `position`. `obj.require(...)` and
+`obj:require(...)` call a field of that name, which loads no module. `..`
+before the word is the concat operator, so that one is a require. */
+fn at_require(bytes: &[u8], position: usize) -> bool {
+    if !at_word(bytes, position, b"require") {
+        return false;
+    }
+    let before = bytes[..position].trim_ascii_end();
+    match before.last() {
+        Some(b':') => false,
+        Some(b'.') => before.ends_with(b".."),
+        _ => true,
+    }
+}
+
+/** `source` with each comment as spaces, and each line break kept, so a
+byte and a line number mean the same place in both. for a search that must
+not stop at words in a comment. */
+pub(crate) fn without_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut output = bytes.to_vec();
+    let mut position = 0;
+    while position < bytes.len() {
+        match bytes[position] {
+            b'-' if bytes.get(position + 1) == Some(&b'-') => {
+                let end = skip_comment(bytes, position);
+                for byte in &mut output[position..end] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                position = end;
+            }
+            b'"' | b'\'' | b'`' => position = skip_short_string(bytes, position),
+            b'[' if long_bracket_level(bytes, position).is_some() => {
+                position = skip_long_string(bytes, position);
+            }
+            _ => position += 1,
+        }
+    }
+    // each byte of a comment is a space now, so the text is still UTF-8
+    String::from_utf8(output).unwrap_or_else(|_| source.to_string())
 }
 
 fn skip_ws(bytes: &[u8], mut position: usize) -> usize {
@@ -1375,5 +1421,74 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn each_string_require_of_a_line_is_mapped() {
+        let upper = |path: &str| Some(path.to_uppercase());
+        let (out, count) = map_string_requires(
+            "return { A = require(\"./a\"), B = require(\"./b\"), C = require('./c') }\n",
+            upper,
+        )
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            out,
+            "return { A = require(\"./A\"), B = require(\"./B\"), C = require('./C') }\n"
+        );
+    }
+
+    #[test]
+    fn a_require_with_no_parentheses_is_mapped() {
+        let upper = |path: &str| Some(path.to_uppercase());
+        let (out, count) =
+            map_string_requires("local a = require \"./a\"\nlocal b = require'./b'\n", upper)
+                .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out, "local a = require \"./A\"\nlocal b = require'./B'\n");
+        // a name that is given a string is no call
+        assert_eq!(map_string_requires("require = \"./a\"\n", upper), None);
+    }
+
+    #[test]
+    fn a_field_named_require_and_an_interpolated_string_hold_no_require() {
+        let upper = |path: &str| Some(path.to_uppercase());
+        for source in [
+            "loader.require(\"./a\")\n",
+            "loader:require(\"./a\")\n",
+            "loader . require \"./a\"\n",
+            "print(`require(\"./a\")`)\n",
+        ] {
+            assert_eq!(map_string_requires(source, upper), None, "{source}");
+        }
+        // `..` joins two values, and the second one is a require
+        let (out, count) =
+            map_string_requires("local s = \"x\" ..require(\"./a\")\n", upper).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(out, "local s = \"x\" ..require(\"./A\")\n");
+
+        let context = dir_module(0, true);
+        for source in [
+            "loader.require(script.Core)\n",
+            "loader:require(script.Core)\n",
+            "print(`require(script.Core)`)\n",
+        ] {
+            assert_eq!(rewrite_source(source, &context), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_comment_reads_as_spaces_and_a_string_stays() {
+        let source = "local a = \"-- no comment\" -- ᴗ a comment\n--[[ two\nlines ]] local b = 1\n";
+        let blank = without_comments(source);
+        assert_eq!(blank.len(), source.len());
+        assert_eq!(
+            blank.lines().collect::<Vec<_>>(),
+            [
+                format!("local a = \"-- no comment\" {}", " ".repeat(16)),
+                " ".repeat(8),
+                format!("{}local b = 1", " ".repeat(9)),
+            ]
+        );
     }
 }

@@ -300,6 +300,21 @@ impl Index {
         }
     }
 
+    /** where a mirror publish goes: whether the index is Wally's kind, the
+    base URL of its API, and its GitHub OAuth client id. None for an index
+    with no API to publish to. */
+    pub fn publish_endpoint(&self) -> Option<(bool, &str, Option<&str>)> {
+        match &self.kind {
+            Kind::Wally(config) => Some((true, &config.api, config.github_oauth_id.as_deref())),
+            Kind::Pesde(config) => Some((
+                false,
+                config.api.as_deref()?,
+                config.github_oauth_id.as_deref(),
+            )),
+            Kind::Forest | Kind::LuaRocks => None,
+        }
+    }
+
     /** Finds the highest version of `name` matching `req`. For pesde
     indices, `prefer`, a project's environment and language, picks between
     a version's targets, see [`pesde::resolve`]. */

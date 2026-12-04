@@ -202,6 +202,17 @@ pub enum Error {
     #[error("Publishing failed for {} target{}: {}", .0.len(), if .0.len() == 1 { "" } else { "s" }, .0.join(", "))]
     TargetPublishFailed(Vec<String>),
 
+    /// a mirror cannot take the package, or refused a call, see [`crate::registry::mirror`].
+    #[error("Cannot mirror to {registry}: {reason}")]
+    Mirror { registry: String, reason: String },
+
+    /// Ember has the version, and these mirror uploads failed. `again` is the command that sends them again.
+    #[error(
+        "The mirror publish failed for {}. Ember has the version; run `{again}` to send it to the mirrors again",
+        .failed.join(", ")
+    )]
+    MirrorFailed { failed: Vec<String>, again: String },
+
     #[error("No target has the ID '{id}'; the targets in ember.toml are {valid}")]
     UnknownTarget { id: String, valid: String },
 

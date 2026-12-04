@@ -1269,6 +1269,50 @@ emberpm.dev, `api.luaupm.com` and `cdn.luaupm.com`. embr gets those files
 from `api.emberpm.dev` and `cdn.emberpm.dev`. To use a local backend, set `EMBER_API_URL`, for example
 `EMBER_API_URL=http://127.0.0.1:8787`.
 
+## Mirrors: publish to Wally and pesde too
+
+A project on Wally or pesde cannot install an Ember package. With a
+`[mirrors]` table, `embr publish` sends each version to Ember, then to the
+other registries in their own format:
+
+```toml
+[mirrors]
+wally = true
+pesde = true
+```
+
+```
+$ embr publish
+✓ Published acme/my-lib@1.2.0 (roblox)
+✓ Mirrored acme/my-lib@1.2.0 to wally as acme/my-lib (shared)
+✓ Mirrored acme/my-lib@1.2.0 to pesde as acme/my_lib (roblox)
+```
+
+- embr writes `wally.toml` and `pesde.toml` from `ember.toml`. The name
+  takes the spelling of each registry: `-` on Wally and `_` on pesde.
+- embr checks each mirror before any upload: the name, the size, the
+  token, and that each dependency is on that registry. No registry takes a
+  version back.
+- Wally and pesde link dependencies beside a package, and embr links them
+  inside it. embr moves the string requires of those links in the mirror
+  archives. A require that embr cannot move stops the publish before any
+  upload.
+- Each place on a mirror belongs to one target of `ember.toml`. A run with
+  `--target` sends only the places of the targets that it publishes.
+- Each mirror needs its own GitHub login: `embr auth login --index wally`,
+  or `EMBER_WALLY_TOKEN` and `EMBER_PESDE_TOKEN` in CI.
+- When a mirror fails after Ember took the version, the error names the
+  command that sends it again: `embr publish --mirrors-only`, with
+  `--channel <name>` after a publish to a channel. That command sends only
+  a version that Ember has. `--no-mirrors` publishes to Ember only.
+- `embr yank` and `embr deprecate` also go to pesde. Wally has no yank and
+  no deprecation.
+- Forest copies each open-source Wally release on its own, so embr sends
+  nothing there.
+
+The full rules are in the
+[Mirrors](https://emberpm.dev/docs/mirrors) page of the docs.
+
 ## `embr mcp`: package search for coding agents
 
 `embr mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)

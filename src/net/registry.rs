@@ -198,6 +198,13 @@ pub fn package_answer(name: &str) -> Result<serde_json::Value, Error> {
 none for a package that the registry does not have, or does not show to
 this caller: the publish that follows then gets the refusal. */
 pub fn published_versions(name: &str) -> Result<Vec<semver::Version>, Error> {
+    let held = published_targets(name)?;
+    Ok(held.into_iter().map(|(version, ..)| version).collect())
+}
+
+/** [`published_versions`] with the target ID of each archive, and whether
+it is yanked: the registry keys an archive by its version and its target. */
+pub fn published_targets(name: &str) -> Result<Vec<(semver::Version, String, bool)>, Error> {
     let answer = match package_answer(name) {
         Err(Error::HiddenNotFound { .. }) => return Ok(Vec::new()),
         answer => answer?,
@@ -206,8 +213,16 @@ pub fn published_versions(name: &str) -> Result<Vec<semver::Version>, Error> {
     Ok(answer["versions"]
         .as_object()
         .into_iter()
-        .flat_map(|versions| versions.keys())
-        .filter_map(|key| semver::Version::parse(key.split(' ').next()?).ok())
+        .flatten()
+        .filter_map(|(key, entry)| {
+            let (version, target) = key.split_once(' ').unwrap_or((key, ""));
+            let yanked = entry["yanked"].as_bool().unwrap_or(false);
+            Some((
+                semver::Version::parse(version).ok()?,
+                target.to_string(),
+                yanked,
+            ))
+        })
         .collect())
 }
 
