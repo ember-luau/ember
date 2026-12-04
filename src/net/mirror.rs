@@ -8,11 +8,13 @@ the Ember token is none of them. */
 use crate::error::Error;
 use crate::net::auth;
 use crate::net::http::{self, error::HttpError};
+use crate::registry::index::named_index_url;
 use crate::registry::index::wally::VERSION_HEADER;
 use crate::registry::mirror::{Kind, Registry};
 use crate::sys::paths;
 use crate::ui;
 use serde::Deserialize;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -59,15 +61,18 @@ pub fn stored(index: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// keeps `token` for `index`, or forgets it. true when the file changed.
+/// keeps `token` for `index`, or forgets it. true when a token came or went.
 pub fn store(index: &str, token: Option<&str>) -> Result<bool, Error> {
     let mut table = read_store();
     let tokens = table
         .entry("tokens")
         .or_insert_with(|| toml::Table::new().into());
-    let Some(tokens) = tokens.as_table_mut() else {
-        return Ok(false);
-    };
+    /* a `tokens` that is no table holds no token. a new table takes its
+    place, so a token that embr says it stored is in the file */
+    if !tokens.is_table() {
+        *tokens = toml::Table::new().into();
+    }
+    let tokens = tokens.as_table_mut().expect("made a table above");
     let changed = match token {
         Some(token) => tokens.insert(index.to_string(), token.into()).is_none(),
         None => tokens.remove(index).is_some(),
@@ -76,8 +81,15 @@ pub fn store(index: &str, token: Option<&str>) -> Result<bool, Error> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&file, toml::to_string(&table)?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // owner-only from the first byte: a write and then a chmod leaves the token readable in between
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut opened = options.open(&file)?;
+    // a file from before keeps its mode through `open`, and it is empty here
     auth::restrict_permissions(&file)?;
+    opened.write_all(toml::to_string(&table)?.as_bytes())?;
     Ok(changed)
 }
 
@@ -139,10 +151,23 @@ pub fn token(registry: &Registry) -> Result<String, Error> {
     if alone {
         return Err(refused(
             registry,
-            format!("no token; set {variable}, or run `embr auth login --index {key}` first"),
+            format!("no token; {} first", way_in(registry)),
         ));
     }
     login(registry)
+}
+
+/** how to give embr a token for `registry`. `--index wally` and `--index
+pesde` name the public index of each, so an index that `[mirrors]` sets
+gets the variable alone. */
+fn way_in(registry: &Registry) -> String {
+    let key = registry.kind.key();
+    let variable = token_var(registry.kind);
+    if named_index_url(key) == Some(registry.index.as_str()) {
+        format!("run `embr auth login --index {key}`, or set {variable}")
+    } else {
+        format!("set {variable} to a token for {}", registry.index)
+    }
 }
 
 /// logs in to `registry` in the browser and keeps the token.
@@ -292,19 +317,17 @@ fn request(registry: &Registry, method: &str, path: &str, token: &str) -> ureq::
         .set("Authorization", &format!("Bearer {token}"))
 }
 
-/// why a registry refused the token or the scope, with the way out.
+/** why a registry refused the token or the scope, with the way out. what
+the registry said goes first: embr only guesses the cause. */
 fn denied(registry: &Registry, status: u16, body: &str) -> Error {
-    let key = registry.kind.key();
+    let said = said(status, body);
     let reason = match status {
-        401 => format!(
-            "it refused the token; run `embr auth login --index {key}`, or set {}",
-            token_var(registry.kind)
-        ),
+        401 => format!("it refused the token: {said}; {}", way_in(registry)),
         403 => format!(
-            "this login may not publish under the scope of {}; the scope belongs to another GitHub account there",
+            "this login may not publish under the scope of {}: {said}; the scope belongs to another GitHub account there",
             registry.name
         ),
-        _ => said(status, body),
+        _ => said,
     };
     refused(registry, reason)
 }
@@ -438,13 +461,27 @@ mod tests {
         assert!(!publish(&registry(Kind::Pesde, &api), "t", b"x").unwrap());
 
         let (api, _) = mock::serve(|_| mock::reply("401 Unauthorized", r#"{"message":"no"}"#));
-        let error = publish(&registry(Kind::Wally, &api), "t", b"x").unwrap_err();
-        assert!(error.to_string().contains("EMBER_WALLY_TOKEN"), "{error}");
+        let mut wally = registry(Kind::Wally, &api);
+        let error = publish(&wally, "t", b"x").unwrap_err().to_string();
+        assert!(error.contains("EMBER_WALLY_TOKEN"), "{error}");
+        assert!(error.contains("no (HTTP 401)"), "{error}");
+        // `--index wally` is the public index, and this registry is another one
+        assert!(!error.contains("embr auth login"), "{error}");
+        wally.index = named_index_url("wally").unwrap().to_string();
+        let error = publish(&wally, "t", b"x").unwrap_err().to_string();
+        assert!(error.contains("embr auth login --index wally"), "{error}");
 
-        let (api, _) = mock::serve(|_| mock::reply("403 Forbidden", ""));
+        let (api, _) =
+            mock::serve(|_| mock::reply("403 Forbidden", r#"{"error":"not a member of acme"}"#));
         let error = publish(&registry(Kind::Pesde, &api), "t", b"x").unwrap_err();
         assert!(
             error.to_string().contains("another GitHub account"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("not a member of acme (HTTP 403)"),
             "{error}"
         );
 
@@ -462,12 +499,16 @@ mod tests {
             "{error}"
         );
 
-        // a redirect gets no token and no archive
-        let (api, log) = mock::serve(|_| {
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        // a redirect gets no token and no archive: the server that it names gets no request
+        let (elsewhere, followed) = mock::serve(|_| mock::reply("200 OK", "{}"));
+        let (api, log) = mock::serve(move |_| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {elsewhere}/v1/publish\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
         });
         assert!(publish(&registry(Kind::Wally, &api), "t", b"x").is_err());
         assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(followed.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -559,8 +600,23 @@ mod tests {
         let index = "https://example.com/store-test-index";
         store(index, Some("gho_kept")).unwrap();
         assert_eq!(stored(index).as_deref(), Some("gho_kept"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store_file().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert!(store(index, None).unwrap());
         assert_eq!(stored(index), None);
         assert!(!store(index, None).unwrap());
+
+        // a `tokens` that is no table does not swallow a token
+        std::fs::write(store_file().unwrap(), "tokens = 5\n").unwrap();
+        store(index, Some("gho_again")).unwrap();
+        assert_eq!(stored(index).as_deref(), Some("gho_again"));
+        store(index, None).unwrap();
     }
 }

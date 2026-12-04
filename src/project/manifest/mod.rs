@@ -154,7 +154,7 @@ wally = true
 pesde = { name = "acme/my_lib" }
 ```
 */
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum Mirror {
     On(bool),
@@ -166,12 +166,35 @@ pub enum Mirror {
         /// the URL of the mirror's index, for a registry that is not the public one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<String>,
+        /** the keys that an entry does not take. [`Manifest::validate`]
+        refuses them: a misspelled `name` otherwise publishes the package
+        under the default name, and no mirror takes a version back. */
+        #[serde(flatten)]
+        unknown: BTreeMap<String, toml::Value>,
     },
 }
 
 impl Mirror {
     pub fn is_on(&self) -> bool {
         !matches!(self, Mirror::On(false))
+    }
+
+    /// what [`Manifest::validate`] refuses in the entry under `key`.
+    fn check(&self, key: &str) -> Result<(), Error> {
+        let Mirror::Table { unknown, .. } = self else {
+            return Ok(());
+        };
+        if key == "forest" {
+            return Err(Error::ManifestInvalid(
+                "[mirrors] forest takes true or false: Forest copies the Wally release under its Wally name".to_string(),
+            ));
+        }
+        match unknown.keys().next() {
+            Some(unknown) => Err(Error::ManifestInvalid(format!(
+                "[mirrors] {key} has the key '{unknown}', which an entry does not take; it takes name and index"
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub fn name(&self) -> Option<&str> {
@@ -1457,6 +1480,9 @@ impl Manifest {
                 "[mirrors] has the key '{key}'; embr mirrors to {}",
                 crate::registry::mirror::KEYS.join(", ")
             )));
+        }
+        for (key, mirror) in &self.mirrors {
+            mirror.check(key)?;
         }
         /* embr prints these names, and a script name comes before the
         command it runs. a carriage return or an escape sequence in one

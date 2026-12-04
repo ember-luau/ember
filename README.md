@@ -1295,11 +1295,16 @@ $ embr publish
   version back.
 - Wally and pesde link dependencies beside a package, and embr links them
   inside it. embr moves the string requires of those links in the mirror
-  archives.
+  archives. A require that embr cannot move stops the publish before any
+  upload.
+- Each place on a mirror belongs to one target of `ember.toml`. A run with
+  `--target` sends only the places of the targets that it publishes.
 - Each mirror needs its own GitHub login: `embr auth login --index wally`,
   or `EMBER_WALLY_TOKEN` and `EMBER_PESDE_TOKEN` in CI.
-- When a mirror fails after Ember took the version, run
-  `embr publish --mirrors-only`. `--no-mirrors` publishes to Ember only.
+- When a mirror fails after Ember took the version, the error names the
+  command that sends it again: `embr publish --mirrors-only`, with
+  `--channel <name>` after a publish to a channel. That command sends only
+  a version that Ember has. `--no-mirrors` publishes to Ember only.
 - `embr yank` and `embr deprecate` also go to pesde. Wally has no yank and
   no deprecation.
 - Forest copies each open-source Wally release on its own, so embr sends

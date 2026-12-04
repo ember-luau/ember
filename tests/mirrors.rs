@@ -21,8 +21,14 @@ struct Request {
 
 type Log = Arc<Mutex<Vec<Request>>>;
 
-/// a server that answers each request with `status` and logs it.
-fn server(status: &'static str) -> (String, Log) {
+/// what Ember answers when it has no version of a package.
+const NOTHING: &str = "{}";
+
+/// what Ember answers when it has `acme/my-lib` 1.2.3 for the roblox target.
+const HELD: &str = r#"{"versions":{"1.2.3 roblox":{}}}"#;
+
+/// a server that answers each request with `status` and the body `answer`, and logs it.
+fn server(status: &'static str, answer: &'static str) -> (String, Log) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let log: Log = Arc::default();
@@ -50,7 +56,6 @@ fn server(status: &'static str) -> (String, Log) {
                 }
             };
             shared.lock().unwrap().push(Request { head, body });
-            let answer = "{}";
             let head = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 answer.len()
@@ -59,6 +64,15 @@ fn server(status: &'static str) -> (String, Log) {
         }
     });
     (url, log)
+}
+
+/// the uploads among the requests that a server got.
+fn posts(log: &Log) -> usize {
+    let lines = lines(log);
+    lines
+        .iter()
+        .filter(|line| line.starts_with("post "))
+        .count()
 }
 
 /// the request lines that a server got, such as "post /v1/publish".
@@ -114,11 +128,21 @@ struct Fixture {
 
 /** a package `acme/my-lib` that depends on `acme/signal` and mirrors to a
 Wally index and a pesde index. both indices hold `acme/signal` 2.1.0.
-`mirror` is the status that the two mirrors answer a request with. */
+`mirror` is the status that the two mirrors answer a request with. Ember
+has no version of the package. */
 fn fixture(name: &str, mirror: &'static str) -> Fixture {
+    fixture_on(name, mirror, NOTHING)
+}
+
+/// [`fixture`] with an Ember that answers each request with `ember`, such as [`HELD`].
+fn fixture_on(name: &str, mirror: &'static str, ember: &'static str) -> Fixture {
     let base = std::env::temp_dir().join(format!("embr-test-mirrors-{name}"));
     let _ = fs::remove_dir_all(&base);
-    let (ember, wally, pesde) = (server("200 OK"), server(mirror), server(mirror));
+    let (ember, wally, pesde) = (
+        server("200 OK", ember),
+        server(mirror, "{}"),
+        server(mirror, "{}"),
+    );
 
     let wally_index = base.join("wally-index");
     write(
@@ -176,15 +200,39 @@ fn fixture(name: &str, mirror: &'static str) -> Fixture {
 }
 
 impl Fixture {
+    /// writes the `ember.toml` of the package. `{wally}` and `{pesde}` stand for the two indices.
+    fn manifest(&self, text: &str) {
+        let index = |name: &str| self.base.join(name).display().to_string();
+        let text = text
+            .replace("{wally}", &index("wally-index"))
+            .replace("{pesde}", &index("pesde-index"));
+        write(&self.package.join("ember.toml"), &text);
+    }
+
+    /// puts an `alloy` on PATH whose build fails.
+    fn failing_alloy(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let alloy = self.base.join("bin/alloy");
+        write(&alloy, "#!/bin/sh\nexit 1\n");
+        fs::set_permissions(&alloy, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// runs embr in the package, with a token for each registry.
     fn run(&self, args: &[&str]) -> Output {
         self.run_in(&self.package, args)
     }
 
     fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
+        // `bin` comes first, so a test can put its own `alloy` there
+        let path = std::env::join_paths(
+            std::iter::once(self.base.join("bin"))
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
         Command::new(env!("CARGO_BIN_EXE_embr"))
             .args(args)
             .current_dir(dir)
+            .env("PATH", path)
             .env("HOME", self.base.join("home"))
             .env("NO_COLOR", "1")
             .env("EMBER_API_URL", &self.ember.0)
@@ -338,7 +386,7 @@ fn a_dependency_that_a_mirror_lacks_stops_the_publish_before_ember() {
 
 #[test]
 fn a_mirror_that_fails_leaves_ember_done_and_mirrors_only_sends_again() {
-    let fixture = fixture("failed", "500 Internal Server Error");
+    let fixture = fixture_on("failed", "500 Internal Server Error", HELD);
     let output = fixture.run(&["publish"]);
     assert!(!output.status.success());
     let said = text(&output);
@@ -349,14 +397,14 @@ fn a_mirror_that_fails_leaves_ember_done_and_mirrors_only_sends_again() {
     let output = fixture.run(&["publish", "--mirrors-only"]);
     assert!(!output.status.success());
     // Ember got no second upload, and each mirror got its own again
-    assert_eq!(lines(&fixture.ember.1).len(), 1);
+    assert_eq!(posts(&fixture.ember.1), 1);
     assert_eq!(lines(&fixture.wally.1).len(), 2);
     assert_eq!(lines(&fixture.pesde.1).len(), 2);
 }
 
 #[test]
 fn a_version_that_a_mirror_has_is_no_failure() {
-    let fixture = fixture("exists", "409 Conflict");
+    let fixture = fixture_on("exists", "409 Conflict", HELD);
     let output = fixture.run(&["publish", "--mirrors-only"]);
     assert!(output.status.success(), "{}", text(&output));
     let said = text(&output);
@@ -364,7 +412,274 @@ fn a_version_that_a_mirror_has_is_no_failure() {
         said.contains("wally has acme/my-lib@1.2.3 (shared) already"),
         "{said}"
     );
+    // embr asks Ember what it has, and uploads nothing there
+    assert_eq!(lines(&fixture.ember.1), ["get /v1/packages/acme/my-lib"]);
+}
+
+#[test]
+fn mirrors_only_sends_nothing_of_a_version_that_ember_lacks() {
+    let fixture = fixture("lacks", "200 OK");
+    let output = fixture.run(&["publish", "--mirrors-only"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(
+        said.contains("Ember has no acme/my-lib@1.2.3 (roblox)"),
+        "{said}"
+    );
+    assert_eq!(posts(&fixture.ember.1), 0);
+    assert!(lines(&fixture.wally.1).is_empty());
+    assert!(lines(&fixture.pesde.1).is_empty());
+}
+
+#[test]
+fn mirrors_only_sends_nothing_of_a_version_that_ember_has_yanked() {
+    let fixture = fixture_on(
+        "yanked",
+        "200 OK",
+        r#"{"versions":{"1.2.3 roblox":{"yanked":true}}}"#,
+    );
+    let output = fixture.run(&["publish", "--mirrors-only"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(
+        said.contains("acme/my-lib@1.2.3 (roblox) is yanked on Ember"),
+        "{said}"
+    );
+    assert!(lines(&fixture.wally.1).is_empty());
+    assert!(lines(&fixture.pesde.1).is_empty());
+}
+
+#[test]
+fn mirrors_only_needs_a_mirror_that_is_on() {
+    let fixture = fixture_on("off", "200 OK", HELD);
+    let manifest = fs::read_to_string(fixture.package.join("ember.toml")).unwrap();
+    let (rest, _) = manifest.split_once("[mirrors]").unwrap();
+    write(
+        &fixture.package.join("ember.toml"),
+        &format!("{rest}[mirrors]\nwally = false\npesde = false\n"),
+    );
+    let output = fixture.run(&["publish", "--mirrors-only"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(said.contains("each entry under [mirrors]"), "{said}");
+    assert!(!said.contains("has no [mirrors] table"), "{said}");
+
+    write(&fixture.package.join("ember.toml"), rest);
+    let output = fixture.run(&["publish", "--mirrors-only"]);
+    assert!(!output.status.success());
+    assert!(text(&output).contains("has no [mirrors] table"));
+    assert!(lines(&fixture.wally.1).is_empty());
+}
+
+/// what Ember answers when the channel `beta` of 1.2.3 has two versions.
+const BETA: &str =
+    r#"{"versions":{"1.2.3 roblox":{},"1.2.3-beta.1 roblox":{},"1.2.3-beta.2 roblox":{}}}"#;
+
+#[test]
+fn mirrors_only_with_a_channel_sends_the_newest_version_of_the_channel() {
+    let fixture = fixture_on("channel", "200 OK", BETA);
+    let output = fixture.run(&["publish", "--mirrors-only", "--channel", "beta"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(posts(&fixture.ember.1), 0);
+    let files = zip_files(&fixture.wally.1.lock().unwrap()[0].body);
+    let manifest: toml::Table = toml::from_str(&files["wally.toml"]).unwrap();
+    assert_eq!(
+        manifest["package"]["version"].as_str(),
+        Some("1.2.3-beta.2")
+    );
+    let files = tar_files(&fixture.pesde.1.lock().unwrap()[0].body);
+    let manifest: toml::Table = toml::from_str(&files["pesde.toml"]).unwrap();
+    assert_eq!(manifest["version"].as_str(), Some("1.2.3-beta.2"));
+
+    // Ember has no version of this channel, so nothing more goes out
+    let output = fixture.run(&["publish", "--mirrors-only", "--channel", "rc"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(said.contains("on the channel rc"), "{said}");
+    assert_eq!(lines(&fixture.wally.1).len(), 1);
+}
+
+#[test]
+fn a_channel_publish_names_the_channel_in_the_command_that_sends_again() {
+    let fixture = fixture_on("channel-failed", "500 Internal Server Error", BETA);
+    let output = fixture.run(&["publish", "--channel", "beta", "--target", "roblox"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(
+        said.contains("run `embr publish --mirrors-only --channel beta --target roblox`"),
+        "{said}"
+    );
+    // the publish made the next version of the channel
+    let ember = fixture.ember.1.lock().unwrap();
+    let upload = ember
+        .iter()
+        .find(|request| request.head.starts_with("post "))
+        .unwrap();
+    assert!(
+        tar_files(&upload.body)["ember.toml"].contains("1.2.3-beta.3"),
+        "{said}"
+    );
+}
+
+/// a manifest with a roblox target and a second target, and Wally as the one mirror.
+const TWO_TARGETS: &str = "[package]\nname = \"acme/my-lib\"\nversion = \"1.2.3\"\nlicense = \"MIT\"\n\
+     authors = [\"acme\"]\n\n\
+     [[target]]\nenvironment = \"roblox\"\nmain = \"src/init.luau\"\n\n\
+     [[target]]\nSECOND\nmain = \"src/init.luau\"\n\n\
+     [mirrors]\nwally = { index = \"{wally}\" }\n";
+
+#[test]
+fn a_target_that_owns_no_slot_sends_nothing_to_wally() {
+    let fixture = fixture("slots", "200 OK");
+    fixture.manifest(&TWO_TARGETS.replace("SECOND", "environment = \"lune\""));
+    write(&fixture.package.join("src/init.luau"), "return {}\n");
+    let output = fixture.run(&["publish", "--target", "lune"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let said = text(&output);
+    assert!(
+        said.contains("Skipping wally (shared): the target roblox owns it"),
+        "{said}"
+    );
+    assert_eq!(posts(&fixture.ember.1), 1);
+    assert!(lines(&fixture.wally.1).is_empty());
+
+    // the roblox target takes its own slot in its own run
+    let output = fixture.run(&["publish", "--target", "roblox"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(lines(&fixture.wally.1), ["post /v1/publish"]);
+}
+
+#[test]
+fn a_failed_target_keeps_the_command_that_sends_the_mirrors_again() {
+    let fixture = fixture_on("build-failed", "500 Internal Server Error", HELD);
+    fixture
+        .manifest(&TWO_TARGETS.replace("SECOND", "environment = \"roblox\"\nlanguage = \"alloy\""));
+    write(&fixture.package.join("src/init.luau"), "return {}\n");
+    fixture.failing_alloy();
+
+    // Ember takes the roblox target, Wally fails, and the alloy build fails
+    let output = fixture.run(&["publish"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert_eq!(posts(&fixture.ember.1), 1);
+    assert!(
+        said.contains("Publishing failed for 1 target: roblox-alloy"),
+        "{said}"
+    );
+    assert!(said.contains("run `embr publish --mirrors-only`"), "{said}");
+
+    // a build that fails is the failure of its target in a --mirrors-only run too
+    let output = fixture.run(&["publish", "--mirrors-only", "--target", "roblox-alloy"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(said.contains("`alloy build` runs before publish"), "{said}");
+    assert_eq!(lines(&fixture.wally.1).len(), 1);
+}
+
+#[test]
+fn a_require_that_embr_cannot_move_stops_the_publish_before_ember() {
+    let fixture = fixture("instance", "200 OK");
+    write(
+        &fixture.package.join("src/init.luau"),
+        "local Signal = require(script.Parent.packages.roblox.Signal)\nreturn Signal\n",
+    );
+    let output = fixture.run(&["publish"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(
+        said.contains("embr could not move the require at src/init.luau:1"),
+        "{said}"
+    );
+    assert!(said.contains("--no-mirrors"), "{said}");
     assert!(lines(&fixture.ember.1).is_empty());
+    assert!(lines(&fixture.wally.1).is_empty());
+    assert!(lines(&fixture.pesde.1).is_empty());
+
+    let output = fixture.run(&["publish", "--no-mirrors"]);
+    assert!(output.status.success(), "{}", text(&output));
+}
+
+/** a workspace with three members: `core` and `app`, which depends on
+`core`, go to Wally, and `plain` goes to Ember alone. `core` is the
+`[mirrors]` table of `core`. */
+fn workspace(fixture: &Fixture, core: &str) -> PathBuf {
+    let root = fixture.base.join("workspace");
+    let _ = fs::remove_dir_all(&root);
+    let index = fixture.base.join("wally-index").display().to_string();
+    write(
+        &root.join("ember.toml"),
+        "[package]\nname = \"acme/root\"\nversion = \"0.0.0\"\nprivate = true\n\n\
+         [target]\nenvironment = \"roblox\"\nworkspace = [\"packages/*\"]\n",
+    );
+    let member = |name: &str, rest: &str, source: &str| {
+        write(
+            &root.join(format!("packages/{name}/ember.toml")),
+            &format!(
+                "[package]\nname = \"acme/{name}\"\nversion = \"1.2.3\"\nlicense = \"MIT\"\n\n\
+                 [target]\nenvironment = \"roblox\"\nmain = \"src/init.luau\"\n\n{}",
+                rest.replace("{wally}", &index)
+            ),
+        );
+        write(&root.join(format!("packages/{name}/src/init.luau")), source);
+    };
+    member("core", core, "return {}\n");
+    member(
+        "app",
+        "[dependencies]\nCore = { workspace = \"acme/core\", version = \"^\" }\n\n\
+         [mirrors]\nwally = { index = \"{wally}\" }\n",
+        "return require(\"./packages/roblox/Core\")\n",
+    );
+    member("plain", "", "return {}\n");
+    root
+}
+
+#[test]
+fn a_workspace_mirrors_the_members_that_have_a_mirror_on() {
+    let fixture = fixture_on("workspace", "200 OK", HELD);
+    let root = workspace(
+        &fixture,
+        "[mirrors]\nwally = { name = \"acme-studio/core\", index = \"{wally}\" }\n",
+    );
+    let output = fixture.run_in(&root, &["publish", "--mirrors-only"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let said = text(&output);
+    assert!(
+        said.contains("Skipping acme/plain: no mirror is on"),
+        "{said}"
+    );
+    assert_eq!(posts(&fixture.ember.1), 0);
+
+    // `app` names `core` as Wally has it: under the name that `core` sets
+    let wally = fixture.wally.1.lock().unwrap();
+    let manifests: Vec<toml::Table> = wally
+        .iter()
+        .map(|request| toml::from_str(&zip_files(&request.body)["wally.toml"]).unwrap())
+        .collect();
+    assert_eq!(manifests.len(), 2);
+    let app = manifests
+        .iter()
+        .find(|manifest| manifest["package"]["name"].as_str() == Some("acme/app"))
+        .unwrap();
+    assert_eq!(
+        app["dependencies"]["Core"].as_str(),
+        Some("acme-studio/core@^1.2.3")
+    );
+}
+
+#[test]
+fn a_member_that_goes_to_no_mirror_stops_the_package_that_depends_on_it() {
+    let fixture = fixture("workspace-member", "200 OK");
+    let root = workspace(&fixture, "");
+    let output = fixture.run_in(&root, &["publish"]);
+    assert!(!output.status.success());
+    let said = text(&output);
+    assert!(
+        said.contains("the dependency 'Core' is the workspace member acme/core"),
+        "{said}"
+    );
+    // `core` and `plain` go to Ember, and `app` goes nowhere
+    assert_eq!(posts(&fixture.ember.1), 2);
+    assert!(lines(&fixture.wally.1).is_empty());
 }
 
 #[test]
@@ -423,4 +738,24 @@ fn a_yank_and_a_deprecation_reach_pesde_and_say_what_wally_lacks() {
     let output = fixture.run_in(&fixture.base, &["yank", "acme/my-lib@1.2.3", "--undo"]);
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(lines(&fixture.pesde.1).len(), 2);
+}
+
+#[test]
+fn a_yank_and_a_deprecation_of_a_private_package_ask_no_mirror() {
+    let fixture = fixture("yank-private", "200 OK");
+    let manifest = fs::read_to_string(fixture.package.join("ember.toml")).unwrap();
+    write(
+        &fixture.package.join("ember.toml"),
+        &manifest.replace("license =", "visibility = \"private\"\nlicense ="),
+    );
+    for args in [
+        &["yank", "acme/my-lib@1.2.3"][..],
+        &["deprecate", "acme/my-lib", "It moved."],
+    ] {
+        let output = fixture.run(args);
+        assert!(output.status.success(), "{}", text(&output));
+        assert!(!text(&output).contains("--no-mirrors"), "{}", text(&output));
+    }
+    assert!(lines(&fixture.wally.1).is_empty());
+    assert!(lines(&fixture.pesde.1).is_empty());
 }

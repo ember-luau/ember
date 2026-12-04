@@ -88,19 +88,29 @@ fn refused(registry: &str, reason: impl Into<String>) -> Error {
     }
 }
 
-/** the registries under `[mirrors]` that are on. an unlisted or private
-package has none: a mirror is public, and no registry takes a version
-back. */
+/** whether the package of `manifest` is public on Ember. only such a
+package goes to a mirror: a mirror is public, and no registry takes a
+version back. */
+fn public(manifest: &Manifest) -> bool {
+    manifest.package.as_ref().is_some_and(|package| {
+        !package.private
+            && !matches!(
+                package.visibility,
+                Some(Visibility::Unlisted | Visibility::Private)
+            )
+    })
+}
+
+/** the registries under `[mirrors]` that are on, for a publish. an unlisted
+or private package with a mirror on is an error: the author asked for a
+mirror that embr must not make. */
 pub fn registries(manifest: &Manifest) -> Result<Vec<Registry>, Error> {
     let on = |key: &str| manifest.mirrors.get(key).filter(|mirror| mirror.is_on());
     if manifest.mirrors.values().all(|mirror| !mirror.is_on()) {
         return Ok(Vec::new());
     }
     let package = manifest.package.as_ref().ok_or(Error::PackageMissing)?;
-    if matches!(
-        package.visibility,
-        Some(Visibility::Unlisted | Visibility::Private)
-    ) {
+    if !public(manifest) {
         return Err(refused(
             "another registry",
             format!(
@@ -115,7 +125,24 @@ pub fn registries(manifest: &Manifest) -> Result<Vec<Registry>, Error> {
             "Forest copies each open-source Wally release on its own, and embr sends nothing there; add `wally = true` to [mirrors]",
         ));
     }
+    opened(manifest)
+}
 
+/** the registries that can hold the package of `manifest`, for a yank or a
+deprecation. a package that a publish sends to no mirror has nothing
+there, and that is no error: Ember has the change by then, and those
+commands have no `--no-mirrors`. */
+pub fn holders(manifest: &Manifest) -> Result<Vec<Registry>, Error> {
+    if !public(manifest) {
+        return Ok(Vec::new());
+    }
+    opened(manifest)
+}
+
+/// each Wally and pesde entry of `[mirrors]` that is on, with what its index says.
+fn opened(manifest: &Manifest) -> Result<Vec<Registry>, Error> {
+    let on = |key: &str| manifest.mirrors.get(key).filter(|mirror| mirror.is_on());
+    let package = manifest.package.as_ref().ok_or(Error::PackageMissing)?;
     let mut found = Vec::new();
     for kind in [Kind::Wally, Kind::Pesde] {
         let Some(mirror) = on(kind.key()) else {
@@ -212,24 +239,33 @@ fn pesde_kind(environment: Environment) -> Option<&'static str> {
     }
 }
 
-/** the pesde targets that hold the Ember target `id` of a package with
-`targets`, for a yank: `roblox-alloy` is `roblox`, and a portable target
-with no Roblox target beside it is `luau` and `roblox`, see [`slots`].
-empty when pesde has no such target. */
-pub fn pesde_targets(targets: &[Target], id: &str) -> Vec<&'static str> {
-    let environment = id.split('-').next().unwrap_or(id);
-    let Some(kind) = Environment::from_embr(environment)
-        .ok()
-        .and_then(pesde_kind)
-    else {
-        return Vec::new();
+/** a target ID in the spelling of today. an index key from before the
+rename says `shared` for `roblox` and `server` for `roblox_server`. */
+pub fn target_id(id: &str) -> String {
+    let (environment, language) = match id.split_once('-') {
+        Some((environment, language)) => (environment, Some(language)),
+        None => (id, None),
     };
-    let copy = kind == "luau" && pick(targets, Environment::Roblox).is_none();
-    if copy {
-        vec![kind, "roblox"]
-    } else {
-        vec![kind]
+    match (Environment::from_embr(environment), language) {
+        (Ok(environment), Some(language)) => format!("{environment}-{language}"),
+        (Ok(environment), None) => environment.to_string(),
+        (Err(_), _) => id.to_string(),
     }
+}
+
+/** the pesde targets that are made from the Ember target `id` of a package
+with `targets`, for a yank. [`slots`] decides, as it does for a publish: a
+portable target with no Roblox target beside it is `luau` and `roblox`.
+with `roblox` and `roblox-alloy`, pesde's `roblox` is made from `roblox`,
+so a yank of `roblox-alloy` names nothing: the version that pesde holds is
+still live on Ember. */
+pub fn pesde_targets(targets: &[Target], id: &str) -> Vec<&'static str> {
+    let id = target_id(id);
+    slots(Kind::Pesde, targets)
+        .into_iter()
+        .filter(|(position, ..)| targets[*position].id() == id)
+        .map(|(.., slot, _)| slot)
+        .collect()
 }
 
 /// the target for `environment`, the one in Luau before one in another language.
@@ -243,7 +279,9 @@ fn pick(targets: &[Target], environment: Environment) -> Option<usize> {
 }
 
 /** what goes to a registry of `kind`: the position of a target, the
-environment that it is sent as, and the slot.
+environment that it is sent as, and the slot. `targets` is each target of
+the manifest, also for a run that publishes some of them: a slot belongs
+to one target, and no other target takes it when that one stays home.
 
 Wally keys a version by nothing else, so it gets one target: the Roblox
 one, else the portable one, else the server one. pesde keys a version by
@@ -300,13 +338,15 @@ home: nobody who installs the package gets it.
 
 Each one must be on the mirror, or the mirrored package does not install.
 An Ember dependency is taken to be mirrored under the name that
-[`name_on`] gives. `local` holds the aliases of workspace members, which
-this same run publishes, so the mirror may not have them yet. */
+[`name_on`] gives. `members` holds the manifest of each workspace member
+among them, by alias. this same run publishes a member, so the mirror may
+not have it yet, and [`member_name`] reads its manifest in place of the
+mirror. */
 fn map_dependencies(
     manifest: &Manifest,
     registry: &Registry,
     environment: Environment,
-    local: &BTreeSet<String>,
+    members: &BTreeMap<String, &Manifest>,
     opened: &mut BTreeMap<String, Index>,
 ) -> Result<Vec<Mapped>, Error> {
     let key = registry.kind.key();
@@ -329,7 +369,14 @@ fn map_dependencies(
                 continue;
             };
             let origin = index.as_deref().unwrap_or(DEFAULT_INDEX_URL);
-            let (name, at, foreign) = if origin == DEFAULT_INDEX_URL {
+            let member = members.get(alias);
+            let (name, at, foreign) = if let Some(member) = member {
+                (
+                    member_name(registry, alias, member)?,
+                    registry.index.as_str(),
+                    false,
+                )
+            } else if origin == DEFAULT_INDEX_URL {
                 (
                     name_on(registry.kind, name, None)?,
                     registry.index.as_str(),
@@ -354,9 +401,7 @@ fn map_dependencies(
                 version.clone()
             };
 
-            // ponytail: a member keeps the default spelling here. read the
-            // member's own `[mirrors] name` when a workspace needs another one
-            let found = if local.contains(alias) {
+            let found = if member.is_some() {
                 target
                     .as_deref()
                     .and_then(|target| Environment::from_embr(target).ok())
@@ -419,6 +464,36 @@ fn map_dependencies(
     Ok(mapped)
 }
 
+/** the name on `registry` of the workspace member `member`, which the
+dependency `alias` names. the member must go to that same registry, or the
+mirrored package depends on a package that is not there. */
+fn member_name(registry: &Registry, alias: &str, member: &Manifest) -> Result<String, Error> {
+    let key = registry.kind.key();
+    let package = member.package.as_ref().ok_or(Error::PackageMissing)?;
+    let stop = |why: String| {
+        refused(
+            key,
+            format!(
+                "the dependency '{alias}' is the workspace member {}, {why}, so the mirrored package does not install; turn on `{key}` under [mirrors] of that member, or pass --no-mirrors",
+                package.name
+            ),
+        )
+    };
+    if !public(member) {
+        return Err(stop("which is not public on Ember".to_string()));
+    }
+    let Some(mirror) = member.mirrors.get(key).filter(|mirror| mirror.is_on()) else {
+        return Err(stop(format!(
+            "and its ember.toml does not turn on `{key}` under [mirrors]"
+        )));
+    };
+    let index = mirror.index().or(named_index_url(key)).unwrap_or_default();
+    if index.trim_end_matches('/') != registry.index.trim_end_matches('/') {
+        return Err(stop(format!("and its `{key}` mirror is {index}")));
+    }
+    name_on(registry.kind, &package.name, mirror.name())
+}
+
 /** the file that `main` names, relative to the package, with `/` between
 its parts, and whether it is an init file. `main` may name the file or the
 folder of an init file. */
@@ -457,35 +532,53 @@ embr links the dependencies of a package inside it, at
 `require("./packages/roblox/Promise")` finds nothing there. `beside` is the
 folder that holds the links on the mirror, relative to the package, and
 may start with `..`. `file` is the file that holds the require. Any other
-require stays as it is. */
+require stays as it is: the path must lead from the file to `packages` at
+the root of the package. a folder of that name deeper in the package is
+the package's own code. */
 fn retarget(path: &str, file: &Path, aliases: &[&str], beside: &[String]) -> Option<String> {
     let segments: Vec<&str> = path.split('/').collect();
-    let [prefix @ .., "packages", folder, alias] = segments.as_slice() else {
+    let [first, climb @ .., "packages", folder, alias] = segments.as_slice() else {
         return None;
     };
-    let known = *folder == "shared"
-        || Environment::ALL
-            .iter()
-            .any(|environment| environment.dir_name() == *folder);
-    if !known
-        || !aliases.contains(alias)
-        || prefix.is_empty()
-        || !prefix
-            .iter()
-            .all(|part| matches!(*part, "." | ".." | "@self"))
-    {
+    if !link_folders().any(|known| known == *folder) || !aliases.contains(alias) {
         return None;
     }
 
     /* where `./` of the file points: its folder, and for an init file the
-    folder above, because an init file is its folder's module */
-    let mut anchor = parts(&pack::tar_path(file.parent().unwrap_or(Path::new(""))));
+    folder above, because an init file is its folder's module. None is the
+    folder above the package */
+    let own = parts(&pack::tar_path(file.parent().unwrap_or(Path::new(""))));
     let init = file
         .file_stem()
         .is_some_and(|stem| stem.eq_ignore_ascii_case("init"));
-    if init && anchor.pop().is_none() {
-        anchor.push("..".to_string());
+    let here = match init {
+        true => own.split_last().map(|(_, above)| above.to_vec()),
+        false => Some(own.clone()),
+    };
+    let mut reached = match *first {
+        // the children of an init file are the files of its folder
+        "@self" if init => own,
+        "." => here.clone()?,
+        ".." => {
+            let mut above = here.clone()?;
+            above.pop()?;
+            above
+        }
+        _ => return None,
+    };
+    for part in climb {
+        match *part {
+            "." => {}
+            ".." => {
+                reached.pop()?;
+            }
+            _ => return None,
+        }
     }
+    if !reached.is_empty() {
+        return None;
+    }
+    let anchor = here.unwrap_or_else(|| vec!["..".to_string()]);
     let mut target: Vec<String> = beside.to_vec();
     target.push((*alias).to_string());
 
@@ -508,30 +601,84 @@ fn retarget(path: &str, file: &Path, aliases: &[&str], beside: &[String]) -> Opt
     Some(written)
 }
 
-/** the bytes of a packed `file` for a mirror. a Luau file gets its nested
-link requires moved, see [`retarget`]. None for `beside` moves nothing. */
+/// the folders under `packages` that embr links a dependency in, `shared` from before the rename too.
+fn link_folders() -> impl Iterator<Item = &'static str> {
+    std::iter::once("shared").chain(
+        Environment::ALL
+            .iter()
+            .map(|environment| environment.dir_name()),
+    )
+}
+
+/** the first place where `source` names the nested link of one of
+`aliases`: its line, and the words. `packages/<environment>/<alias>` is
+the string form and `packages.<environment>.<alias>` is the instance form,
+as in `script.Parent.packages.roblox.Signal`. a comment does not count. */
+fn nested_link(source: &str, aliases: &[&str]) -> Option<(usize, String)> {
+    if !source.contains("packages") {
+        return None;
+    }
+    let code = requires::without_comments(source);
+    let bytes = code.as_bytes();
+    // `Signal` is not `Signals`, and `packages` is not `mypackages`
+    let edge = |byte: Option<&u8>| {
+        byte.is_none_or(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+    };
+    let mut first: Option<(usize, String)> = None;
+    for alias in aliases {
+        for folder in link_folders() {
+            for separator in ['/', '.'] {
+                let words = format!("packages{separator}{folder}{separator}{alias}");
+                let found = code.match_indices(&words).map(|(at, _)| at).find(|at| {
+                    edge(at.checked_sub(1).map(|before| &bytes[before]))
+                        && edge(bytes.get(at + words.len()))
+                });
+                if let Some(at) = found
+                    && first.as_ref().is_none_or(|(earlier, _)| at < *earlier)
+                {
+                    first = Some((at, words));
+                }
+            }
+        }
+    }
+    first.map(|(at, words)| (code[..at].matches('\n').count() + 1, words))
+}
+
+/** the bytes of a packed `file` for the mirror `key`. a Luau file gets its
+nested link requires moved, see [`retarget`].
+
+A require that embr did not move finds nothing on the mirror, and the
+mirror keeps that version for good. So a file that still names a nested
+link after the move is an error, here, before any upload. */
 fn contents(
     root: &Path,
     file: &Path,
     aliases: &[&str],
-    beside: Option<&[String]>,
+    beside: &[String],
+    key: &str,
 ) -> Result<Vec<u8>, Error> {
     let bytes = std::fs::read(root.join(file))?;
     let luau = file
         .extension()
         .is_some_and(|extension| extension == "luau" || extension == "lua");
-    let (Some(beside), true, false) = (beside, luau, aliases.is_empty()) else {
+    if !luau || aliases.is_empty() {
         return Ok(bytes);
-    };
+    }
     let Ok(source) = std::str::from_utf8(&bytes) else {
         return Ok(bytes);
     };
-    Ok(
-        match requires::map_string_requires(source, |path| retarget(path, file, aliases, beside)) {
-            Some((moved, _)) => moved.into_bytes(),
-            None => bytes,
-        },
-    )
+    let moved = requires::map_string_requires(source, |path| retarget(path, file, aliases, beside))
+        .map(|(moved, _)| moved);
+    if let Some((line, words)) = nested_link(moved.as_deref().unwrap_or(source), aliases) {
+        return Err(refused(
+            key,
+            format!(
+                "embr could not move the require at {}:{line}, which names `{words}`, to the place where {key} links that dependency; `embr publish --no-mirrors` publishes to Ember alone",
+                pack::tar_path(file)
+            ),
+        ));
+    }
+    Ok(moved.map_or(bytes, String::into_bytes))
 }
 
 /// `key = value` in `table` when there is a value.
@@ -687,7 +834,16 @@ fn wally_archive(
         }
         project["name"] = short.into();
         let module = project["tree"]["$path"].as_str().map(str::to_string);
-        (Some(project), module)
+        /* without the module embr cannot tell where Wally links the
+        dependencies, so no require moves. a package with no dependency
+        has no such require */
+        if module.is_none() && !dependencies.is_empty() {
+            return Err(refused(
+                "wally",
+                "default.project.json has no string at `tree.$path`; embr needs that folder or file, the module of the package, to point each require of a dependency at the place where Wally links it",
+            ));
+        }
+        (Some(project), module.unwrap_or_default())
     } else {
         let main = target.main.as_deref().unwrap_or("");
         let (entry, init) = entry_file(root, main).ok_or_else(|| {
@@ -703,15 +859,12 @@ fn wally_archive(
         .to_string();
         let project = (!module.is_empty())
             .then(|| serde_json::json!({ "name": short, "tree": { "$path": module } }));
-        (project, Some(module))
+        (project, module)
     };
-    let beside = module.map(|module| {
-        let mut beside = parts(&module);
-        if beside.pop().is_none() {
-            beside.push("..".to_string());
-        }
-        beside
-    });
+    let mut beside = parts(&module);
+    if beside.pop().is_none() {
+        beside.push("..".to_string());
+    }
     let aliases: Vec<&str> = dependencies.iter().map(|d| d.alias.as_str()).collect();
 
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -724,7 +877,7 @@ fn wally_archive(
         if is_manifest(file) {
             writer.write_all(toml::to_string(manifest)?.as_bytes())?;
         } else {
-            writer.write_all(&contents(root, file, &aliases, beside.as_deref())?)?;
+            writer.write_all(&contents(root, file, &aliases, &beside, "wally")?)?;
         }
     }
     writer.start_file("wally.toml", options)?;
@@ -819,7 +972,7 @@ fn pesde_archive(
         } else {
             append(
                 &pack::tar_path(file),
-                &contents(root, file, &aliases, Some(&beside))?,
+                &contents(root, file, &aliases, &beside, "pesde")?,
             )?;
         }
     }
@@ -850,13 +1003,16 @@ fn pesde_archive(
 /** packs each archive that goes to `registries`, and gives the lines that
 say what does not go. it sends nothing. `manifest` is the one that the
 Ember archive holds, with its `targets` taken out into `targets`; it comes
-back that way. `local` is as for [`map_dependencies`]. */
+back that way. `targets` is each target of the manifest, and `run` holds
+the IDs of the ones that this run publishes. a slot whose target is not in
+`run` stays empty in this run. `members` is as for [`map_dependencies`]. */
 pub fn prepare(
     root: &Path,
     manifest: &mut Manifest,
     targets: &[Target],
+    run: &[String],
     registries: &[Registry],
-    local: &BTreeSet<String>,
+    members: &BTreeMap<String, &Manifest>,
 ) -> Result<(Vec<Upload>, Vec<String>), Error> {
     let mut uploads = Vec::new();
     let mut notes = Vec::new();
@@ -884,7 +1040,7 @@ pub fn prepare(
             ));
         }
         for (position, target) in targets.iter().enumerate() {
-            if !chosen.iter().any(|(taken, ..)| *taken == position) {
+            if run.contains(&target.id()) && !chosen.iter().any(|(taken, ..)| *taken == position) {
                 notes.push(format!(
                     "The target {} does not go to {key}: it has no place for it",
                     target.id()
@@ -892,8 +1048,15 @@ pub fn prepare(
             }
         }
         for (position, environment, slot, copy) in chosen {
+            let id = targets[position].id();
+            if !run.contains(&id) {
+                notes.push(format!(
+                    "Skipping {key} ({slot}): the target {id} owns it, and this run does not publish that target"
+                ));
+                continue;
+            }
             manifest.targets = vec![targets[position].clone()];
-            let result = map_dependencies(manifest, registry, environment, local, &mut opened)
+            let result = map_dependencies(manifest, registry, environment, members, &mut opened)
                 .and_then(|dependencies| match registry.kind {
                     Kind::Wally => wally_archive(root, manifest, registry, slot, &dependencies),
                     Kind::Pesde => pesde_archive(root, manifest, registry, slot, &dependencies),
@@ -902,7 +1065,7 @@ pub fn prepare(
             match result {
                 Ok(archive) => uploads.push(Upload {
                     registry: registry.clone(),
-                    source: targets[position].id(),
+                    source: id,
                     slot,
                     archive,
                 }),
@@ -1072,11 +1235,177 @@ mod tests {
         .unwrap();
         assert_eq!(pesde_targets(both.targets(), "luau"), ["luau"]);
         assert_eq!(pesde_targets(both.targets(), "roblox-alloy"), ["roblox"]);
-        assert_eq!(
-            pesde_targets(both.targets(), "roblox_server"),
-            ["roblox_server"]
-        );
+        // the package has no such target, so pesde holds nothing of it
+        assert!(pesde_targets(both.targets(), "roblox_server").is_empty());
         assert!(pesde_targets(both.targets(), "zune").is_empty());
+    }
+
+    #[test]
+    fn a_yank_leaves_a_pesde_target_that_another_ember_target_owns() {
+        let manifest = Manifest::parse(
+            "[[target]]\nenvironment = \"roblox\"\n\n[[target]]\nenvironment = \"roblox\"\nlanguage = \"alloy\"\n",
+        )
+        .unwrap();
+        // pesde's `roblox` is made from the Luau target, which stays live on Ember
+        assert!(pesde_targets(manifest.targets(), "roblox-alloy").is_empty());
+        assert_eq!(pesde_targets(manifest.targets(), "roblox"), ["roblox"]);
+        // an ID from before the rename names the same target
+        assert_eq!(pesde_targets(manifest.targets(), "shared"), ["roblox"]);
+        assert_eq!(target_id("server-alloy"), "roblox_server-alloy");
+        assert_eq!(target_id("mars"), "mars");
+    }
+
+    /// a package with the targets `targets` and no dependency, in a scratch folder.
+    fn with_targets(name: &str, targets: &[(&str, &str)]) -> (PathBuf, Manifest, Vec<Target>) {
+        let root = std::env::temp_dir().join(format!("embr-test-mirror-{name}"));
+        let _ = fs::remove_dir_all(&root);
+        let mut text =
+            "[package]\nname = \"acme/my-lib\"\nversion = \"1.2.3\"\nlicense = \"MIT\"\n"
+                .to_string();
+        for (environment, language) in targets {
+            text.push_str(&format!(
+                "\n[[target]]\nenvironment = \"{environment}\"\nlanguage = \"{language}\"\nmain = \"src/init.luau\"\n"
+            ));
+        }
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("ember.toml"), &text).unwrap();
+        fs::write(root.join("src/init.luau"), "return {}\n").unwrap();
+        let mut manifest = Manifest::parse(&text).unwrap();
+        let targets = std::mem::take(&mut manifest.targets);
+        (root, manifest, targets)
+    }
+
+    /// what [`prepare`] sends for the targets `run`: each registry with its source and its slot.
+    fn prepared(
+        root: &Path,
+        manifest: &mut Manifest,
+        targets: &[Target],
+        run: &[&str],
+        kinds: &[Kind],
+    ) -> (Vec<(&'static str, String, &'static str)>, Vec<String>) {
+        let run: Vec<String> = run.iter().map(|id| id.to_string()).collect();
+        let registries: Vec<Registry> = kinds
+            .iter()
+            .map(|kind| registry(*kind, name_on(*kind, "acme/my-lib", None).unwrap().as_str()))
+            .collect();
+        let (uploads, notes) =
+            prepare(root, manifest, targets, &run, &registries, &BTreeMap::new()).unwrap();
+        let sent = uploads
+            .into_iter()
+            .map(|upload| (upload.registry.kind.key(), upload.source, upload.slot))
+            .collect();
+        (sent, notes)
+    }
+
+    #[test]
+    fn a_slot_stays_empty_when_its_target_is_not_in_the_run() {
+        let (root, mut manifest, targets) = with_targets(
+            "slots-server",
+            &[("roblox", "luau"), ("roblox_server", "luau")],
+        );
+        // the server target never takes the place of the roblox target on Wally
+        let (sent, notes) = prepared(
+            &root,
+            &mut manifest,
+            &targets,
+            &["roblox_server"],
+            &[Kind::Wally],
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(
+            notes.iter().any(|note| note
+                == "Skipping wally (shared): the target roblox owns it, and this run does not publish that target"),
+            "{notes:?}"
+        );
+        let (sent, _) = prepared(
+            &root,
+            &mut manifest,
+            &targets,
+            &["roblox", "roblox_server"],
+            &[Kind::Wally],
+        );
+        assert_eq!(sent, [("wally", "roblox".to_string(), "shared")]);
+
+        /* the build of the alloy target failed, so the run holds the
+        portable target alone. it keeps its own place and takes no other */
+        let (root, mut manifest, targets) =
+            with_targets("slots-alloy", &[("roblox", "alloy"), ("portable", "luau")]);
+        let (sent, notes) = prepared(
+            &root,
+            &mut manifest,
+            &targets,
+            &["luau"],
+            &[Kind::Wally, Kind::Pesde],
+        );
+        assert_eq!(sent, [("pesde", "luau".to_string(), "luau")]);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note
+                    .starts_with("Skipping pesde (roblox): the target roblox-alloy owns it")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_member_goes_to_the_same_mirror_under_its_own_name() {
+        let manifest = Manifest::parse(
+            "[package]\nname = \"acme/my-lib\"\nversion = \"1.0.0\"\n\n[target]\nenvironment = \"roblox\"\n\n\
+             [dependencies]\nCore = { name = \"acme/core\", version = \"^1.0.0\" }\n",
+        )
+        .unwrap();
+        let registry = registry(Kind::Pesde, "acme/my_lib");
+        let member = |package: &str, mirrors: &str| {
+            Manifest::parse(&format!(
+                "[package]\nname = \"acme/core\"\nversion = \"1.0.0\"\n{package}\n\
+                 [target]\nenvironment = \"roblox\"\n\n{mirrors}"
+            ))
+            .unwrap()
+        };
+        let map = |member: &Manifest| {
+            let members = BTreeMap::from([("Core".to_string(), member)]);
+            map_dependencies(
+                &manifest,
+                &registry,
+                Environment::Roblox,
+                &members,
+                &mut BTreeMap::new(),
+            )
+        };
+        let here = format!("index = \"{}\"", registry.index);
+
+        let mapped = map(&member(
+            "",
+            &format!("[mirrors]\npesde = {{ name = \"acme_studio/core\", {here} }}\n"),
+        ))
+        .unwrap();
+        assert_eq!(mapped[0].name, "acme_studio/core");
+        let mapped = map(&member("", &format!("[mirrors]\npesde = {{ {here} }}\n"))).unwrap();
+        assert_eq!(mapped[0].name, "acme/core");
+
+        for (package, mirrors, why) in [
+            ("", String::new(), "does not turn on `pesde`"),
+            (
+                "",
+                "[mirrors]\nwally = true\npesde = false\n".to_string(),
+                "does not turn on `pesde`",
+            ),
+            (
+                "visibility = \"unlisted\"\n",
+                format!("[mirrors]\npesde = {{ {here} }}\n"),
+                "not public on Ember",
+            ),
+            // the public pesde index is not the index of this registry
+            (
+                "",
+                "[mirrors]\npesde = true\n".to_string(),
+                "its `pesde` mirror is",
+            ),
+        ] {
+            let error = map(&member(package, &mirrors)).err().unwrap().to_string();
+            assert!(error.contains("the workspace member acme/core"), "{error}");
+            assert!(error.contains(why), "{error}");
+        }
     }
 
     #[test]
@@ -1125,6 +1454,93 @@ mod tests {
             at("src/init.luau", "@pkg/packages/roblox/Signal", &[]),
             None
         );
+        // a `packages` folder deeper in the package is the package's own code
+        assert_eq!(at("src/x/a.luau", "./packages/roblox/Signal", &[]), None);
+        assert_eq!(at("src/util.luau", "./packages/roblox/Signal", &[]), None);
+        assert_eq!(
+            at("src/init.luau", "@self/packages/roblox/Signal", &[]),
+            None
+        );
+        // and so is one above the package
+        assert_eq!(at("init.luau", "./packages/roblox/Signal", &[".."]), None);
+        assert_eq!(
+            at("src/util.luau", "../../packages/roblox/Signal", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_require_that_does_not_move_stops_the_archive() {
+        let registry = registry(Kind::Wally, "acme/my-lib");
+        let packed = |name: &str, source: &str| {
+            let (root, manifest) = package(name, "src/init.luau", &[("src/init.luau", source)]);
+            wally_archive(&root, &manifest, &registry, "shared", &signal()).map(zip_files)
+        };
+        // each require of a line moves, with and without parentheses
+        let files = packed(
+            "moves",
+            "return { A = require(\"./packages/roblox/Signal\"), B = require(\"./packages/roblox/Signal\") }\n\
+             local C = require \"./packages/roblox/Signal\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            files["src/init.luau"],
+            "return { A = require(\"./Signal\"), B = require(\"./Signal\") }\nlocal C = require \"./Signal\"\n"
+        );
+
+        for (name, source, words) in [
+            (
+                "stays-instance",
+                "local a = 1\nlocal Signal = require(script.Parent.packages.roblox.Signal)\n",
+                "packages.roblox.Signal",
+            ),
+            (
+                "stays-string",
+                "local path = \"./packages/roblox/Signal\"\nlocal Signal = require(path)\n",
+                "packages/roblox/Signal",
+            ),
+        ] {
+            let error = packed(name, source).err().unwrap().to_string();
+            assert!(error.contains("embr could not move the require"), "{error}");
+            assert!(error.contains(words), "{error}");
+            assert!(error.contains("--no-mirrors"), "{error}");
+        }
+        let error = packed(
+            "stays-line",
+            "local a = 1\nlocal Signal = require(script.Parent.packages.roblox.Signal)\n",
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("src/init.luau:2"), "{error}");
+        // another name is another module
+        assert!(packed("other", "return require(\"./packages/roblox/Signals\")\n").is_ok());
+    }
+
+    #[test]
+    fn a_project_file_with_no_module_path_stops_a_package_with_dependencies() {
+        let (root, manifest) = package(
+            "wally-no-path",
+            "lib/init.luau",
+            &[
+                (
+                    "lib/init.luau",
+                    "return require(\"./packages/roblox/Signal\")\n",
+                ),
+                (
+                    "default.project.json",
+                    "{ \"name\": \"Whatever\", \"tree\": { \"$className\": \"Folder\" } }",
+                ),
+            ],
+        );
+        let registry = registry(Kind::Wally, "acme/my-lib");
+        let error = wally_archive(&root, &manifest, &registry, "shared", &signal())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("tree.$path"), "{error}");
+        // with no dependency, no require needs the module
+        assert!(wally_archive(&root, &manifest, &registry, "shared", &[]).is_ok());
     }
 
     #[test]
@@ -1291,6 +1707,8 @@ mod tests {
         .unwrap();
         let error = registries(&manifest).unwrap_err().to_string();
         assert!(error.contains("not public"), "{error}");
+        // a yank finds no mirror of it, and that is no error
+        assert!(holders(&manifest).unwrap().is_empty());
 
         // a mirror that is off asks for nothing
         let off = Manifest::parse(
@@ -1308,6 +1726,7 @@ mod tests {
         .unwrap();
         let error = registries(&forest).unwrap_err().to_string();
         assert!(error.contains("wally = true"), "{error}");
+        assert!(holders(&forest).unwrap().is_empty());
     }
 
     #[test]
@@ -1317,5 +1736,30 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("'npm'"), "{error}");
+    }
+
+    #[test]
+    fn a_mirror_entry_takes_only_the_keys_that_embr_knows() {
+        let parse = |entry: &str| {
+            Manifest::parse(&format!(
+                "[target]\nenvironment = \"roblox\"\n\n[mirrors]\n{entry}\n"
+            ))
+        };
+        // a misspelled `name` must not publish under the default name
+        let error = parse("pesde = { nmae = \"acme/other\" }")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'nmae'"), "{error}");
+        assert!(error.contains("[mirrors] pesde"), "{error}");
+        let error = parse("forest = { name = \"acme/other\" }")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("forest takes true or false"), "{error}");
+        let whole = parse(
+            "wally = true\nforest = true\npesde = { name = \"acme/other\", index = \"https://example.com/index\" }",
+        )
+        .unwrap();
+        // the table ships as the author wrote it
+        assert!(!toml::to_string(&whole).unwrap().contains("unknown"));
     }
 }

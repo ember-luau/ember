@@ -11,7 +11,7 @@ use crate::registry::index::git::Reference;
 use crate::registry::{local, mirror, pack};
 use crate::ui;
 use clap::Args;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
@@ -37,8 +37,8 @@ pub struct PublishArgs {
     /// Send nothing to the registries under [mirrors]
     #[arg(long, conflicts_with = "mirrors_only")]
     pub no_mirrors: bool,
-    /// Send the version to the registries under [mirrors] only; Ember has it already
-    #[arg(long, conflicts_with_all = ["local", "channel", "notes"])]
+    /// Send the version to the registries under [mirrors] only; Ember has it already. With --channel, the newest version of that channel
+    #[arg(long, conflicts_with_all = ["local", "notes"])]
     pub mirrors_only: bool,
 }
 
@@ -85,7 +85,7 @@ fn publish(args: &PublishArgs, published: &mut Vec<serde_json::Value>) -> Result
     let oidc_token = oidc_token.as_deref();
 
     if manifest.workspace_members().is_empty() {
-        publish_project(manifest, args, notes, oidc_token, published)?;
+        publish_project(manifest, args, notes, oidc_token, published, false)?;
         return lifecycle.after();
     }
 
@@ -96,7 +96,7 @@ fn publish(args: &PublishArgs, published: &mut Vec<serde_json::Value>) -> Result
     let mut failed = Vec::new();
 
     let root_name = manifest.name().unwrap_or("the workspace root").to_string();
-    if let Err(error) = publish_project(manifest, args, notes, oidc_token, published) {
+    if let Err(error) = publish_project(manifest, args, notes, oidc_token, published, true) {
         ui::print_error(&format!("{root_name}: {error}"));
         failed.push(root_name);
     }
@@ -110,7 +110,7 @@ fn publish(args: &PublishArgs, published: &mut Vec<serde_json::Value>) -> Result
             let manifest = Manifest::load()?;
             let lifecycle = Lifecycle::of(&manifest, hooks::PUBLISH);
             lifecycle.before()?;
-            publish_project(manifest, args, notes, oidc_token, published)?;
+            publish_project(manifest, args, notes, oidc_token, published, true)?;
             lifecycle.after()
         });
         if let Err(error) = result {
@@ -131,13 +131,15 @@ fn publish(args: &PublishArgs, published: &mut Vec<serde_json::Value>) -> Result
 target that `selected` names, or for each target when it names none.
 private packages and main-less workspace roots say so and skip instead of
 failing. that's how a container root stays unpublished while its members
-go out. `notes` is the text of the `--notes` file. */
+go out. `notes` is the text of the `--notes` file. `in_workspace` says that
+the run publishes a whole workspace, and this project is one part of it. */
 fn publish_project(
     mut manifest: Manifest,
     args: &PublishArgs,
     notes: Option<&str>,
     oidc_token: Option<&str>,
     published: &mut Vec<serde_json::Value>,
+    in_workspace: bool,
 ) -> Result<(), Error> {
     /* the one command that needs a [package] table: it is the registry
     metadata, and nothing else in embr reads it. a workspace root without one
@@ -167,6 +169,29 @@ fn publish_project(
     if !manifest.workspace_members().is_empty() && !has_main {
         println!("Skipping {}: workspace root without a main", package.name);
         return Ok(());
+    }
+
+    /* a `--mirrors-only` run has nothing to send for a package with no
+    mirror on. a workspace holds such members beside the mirrored ones, so
+    there it is a skip. for one package it is a mistake */
+    if args.mirrors_only && manifest.mirrors.values().all(|mirror| !mirror.is_on()) {
+        if in_workspace {
+            println!(
+                "Skipping {}: no mirror is on in its ember.toml",
+                package.name
+            );
+            return Ok(());
+        }
+        return Err(Error::Mirror {
+            registry: "another registry".to_string(),
+            reason: match manifest.mirrors.is_empty() {
+                true => format!("{} has no [mirrors] table in ember.toml", package.name),
+                false => format!(
+                    "each entry under [mirrors] of {} is `false`, so no mirror is on",
+                    package.name
+                ),
+            },
+        });
     }
 
     /* a channel moves after the publish, and the version that this
@@ -235,11 +260,36 @@ fn publish_project(
     /* a publish to a channel gets its version from embr, so the author
     does not count prereleases. a version that has a prerelease part is the
     author's own choice and goes out as it is. the version goes into the
-    archive's manifest only, and each target of this run gets the same one */
+    archive's manifest only, and each target of this run gets the same one.
+
+    a `--mirrors-only` run makes no version. it sends the newest one that
+    Ember has on the channel, and `on_ember` is what Ember has: each
+    version with the ID of its target */
+    let on_ember = match args.mirrors_only {
+        true => Some(registry::published_targets(&package_name)?),
+        false => None,
+    };
     let version = match &args.channel {
         Some(channel) if version.pre.is_empty() => {
-            let published = published_versions(&package_name, args.local)?;
-            let next = next_channel_version(&version, channel, &published);
+            let next = match &on_ember {
+                Some(held) => {
+                    let held: Vec<_> = held.iter().map(|(version, ..)| version.clone()).collect();
+                    let newest = highest_channel_number(&version, channel, &held);
+                    if newest == 0 {
+                        return Err(Error::Mirror {
+                            registry: "another registry".to_string(),
+                            reason: format!(
+                                "Ember has no version of {package_name} {version} on the channel {channel}; publish one with `embr publish --channel {channel}` first"
+                            ),
+                        });
+                    }
+                    channel_version(&version, channel, newest)
+                }
+                None => {
+                    let published = published_versions(&package_name, args.local)?;
+                    next_channel_version(&version, channel, &published)
+                }
+            };
             if let Some(package) = &mut manifest.package {
                 package.version = next.to_string();
             }
@@ -249,13 +299,24 @@ fn publish_project(
     };
 
     /* a workspace member goes out in this same run, so a mirror may not
-    have it when embr looks for the dependencies there */
-    let members: BTreeSet<String> = manifest
+    have it when embr looks for the dependencies there. the member's own
+    ember.toml says whether it goes to that mirror, and under which name */
+    let workspace = member_workspace(&manifest, root)?;
+    let members: BTreeMap<String, &Manifest> = manifest
         .dependencies
         .iter()
         .chain(&manifest.peer_dependencies)
-        .filter(|(_, dependency)| matches!(dependency, Dependency::Workspace { .. }))
-        .map(|(alias, _)| alias.clone())
+        .filter_map(|(alias, dependency)| {
+            let Dependency::Workspace {
+                workspace: name, ..
+            } = dependency
+            else {
+                return None;
+            };
+            // the conversion below says so when the member is not there
+            let member = workspace.as_ref()?.member(name)?;
+            Some((alias.clone(), &member.manifest))
+        })
         .collect();
 
     /* workspace deps become registry ones in the archive's manifest,
@@ -269,9 +330,11 @@ fn publish_project(
     strip_local_tables(&mut manifest);
     strip_dev_channels(&mut manifest);
 
-    let targets: Vec<Target> = std::mem::take(&mut manifest.targets)
-        .into_iter()
+    let all_targets = std::mem::take(&mut manifest.targets);
+    let targets: Vec<Target> = all_targets
+        .iter()
         .filter(|target| ids.contains(&target.id()))
+        .cloned()
         .collect();
     let count = targets.len();
 
@@ -283,14 +346,11 @@ fn publish_project(
     let mut tokens = BTreeMap::new();
     if !args.local && !args.no_mirrors && !super::pack::active() {
         let registries = mirror::registries(&manifest)?;
-        if registries.is_empty() && args.mirrors_only {
-            return Err(Error::Mirror {
-                registry: "another registry".to_string(),
-                reason: format!("{package_name} has no [mirrors] table in ember.toml"),
-            });
-        }
-        // a target whose build failed has nothing to pack; its own publish says so
-        let built: Vec<Target> = targets
+        /* a target whose build failed has nothing to pack; its own publish
+        says so. each place on a mirror belongs to one target of the whole
+        manifest, so `prepare` gets them all, and leaves empty the places
+        of the targets that this run does not publish */
+        let run: Vec<String> = targets
             .iter()
             .filter(|target| {
                 target
@@ -298,9 +358,16 @@ fn publish_project(
                     .builder()
                     .is_none_or(|program| !matches!(builds.get(program), Some(Err(_))))
             })
-            .cloned()
+            .map(Target::id)
             .collect();
-        let (packed, lines) = mirror::prepare(root, &mut manifest, &built, &registries, &members)?;
+        let (packed, lines) = mirror::prepare(
+            root,
+            &mut manifest,
+            &all_targets,
+            &run,
+            &registries,
+            &members,
+        )?;
         for line in lines {
             println!("{line}");
         }
@@ -318,17 +385,19 @@ fn publish_project(
     let package = format!("{package_name}@{version}");
     for target in targets {
         let id = target.id();
-        /* the archive's ember.toml holds this one target as a plain
-        [target] table, which is all the registry accepts */
-        manifest.targets = vec![target];
-        let result = if args.mirrors_only {
-            Ok(
-                serde_json::json!({ "name": package_name, "version": version.to_string(), "target": id }),
-            )
-        } else {
-            publish_target(
-                root, &manifest, &builds, &package, args, oidc_token, &mut token,
-            )
+        let result = match &on_ember {
+            Some(held) => {
+                let mirrored = uploads.iter().any(|upload| upload.source == id);
+                held_target(&target, &builds, mirrored, held, &package_name, &version)
+            }
+            None => {
+                /* the archive's ember.toml holds this one target as a plain
+                [target] table, which is all the registry accepts */
+                manifest.targets = vec![target];
+                publish_target(
+                    root, &manifest, &builds, &package, args, oidc_token, &mut token,
+                )
+            }
         };
         match result {
             Ok(mut record) => {
@@ -368,18 +437,79 @@ fn publish_project(
             notes_sent = send_notes(args, &package_name, &version, body, token.as_deref());
         }
     }
+    // the same run again, for the mirrors alone
+    let mut again = "embr publish --mirrors-only".to_string();
+    if let Some(channel) = &args.channel {
+        again.push_str(&format!(" --channel {channel}"));
+    }
+    for id in &args.targets {
+        again.push_str(&format!(" --target {id}"));
+    }
+    let mirrors_sent = match mirrors_failed.is_empty() {
+        true => Ok(()),
+        false => Err(Error::MirrorFailed {
+            failed: mirrors_failed,
+            again,
+        }),
+    };
     if !failed.is_empty() {
-        // the failed targets are the error of the run, so the notes say theirs here
-        if let Err(error) = &notes_sent {
+        /* the failed targets are the error of the run, so the notes and
+        the mirrors say theirs here */
+        for error in [&notes_sent, &mirrors_sent]
+            .into_iter()
+            .filter_map(|sent| sent.as_ref().err())
+        {
             ui::print_error(&error.to_string());
         }
         return Err(Error::TargetPublishFailed(failed));
     }
     notes_sent?;
-    if !mirrors_failed.is_empty() {
-        return Err(Error::MirrorFailed(mirrors_failed));
+    mirrors_sent
+}
+
+/** the entry for `--json` of `target` in a `--mirrors-only` run, which
+sends nothing to Ember. a mirror gets only what Ember took, so a target
+that goes to a mirror must be in `held`, which is what Ember has: each
+version with the ID of its target. a build that failed is the error of its
+target, as in a full publish. */
+fn held_target(
+    target: &Target,
+    builds: &BTreeMap<&'static str, Result<(), String>>,
+    mirrored: bool,
+    held: &[(semver::Version, String, bool)],
+    name: &str,
+    version: &semver::Version,
+) -> Result<serde_json::Value, Error> {
+    let id = target.id();
+    if let Some(program) = target.language.builder()
+        && let Some(Err(reason)) = builds.get(program)
+    {
+        return Err(Error::LanguageBuild {
+            program,
+            reason: reason.clone(),
+        });
     }
-    Ok(())
+    let on_ember = held
+        .iter()
+        .find(|(other, target, _)| other == version && mirror::target_id(target) == id);
+    let refusal = match on_ember {
+        _ if !mirrored => None,
+        None => Some(format!(
+            "Ember has no {name}@{version} ({id}), and a mirror gets only what Ember took; publish it without --mirrors-only first"
+        )),
+        // Wally has no yank, so the version would stay live there
+        Some((.., true)) => Some(format!(
+            "{name}@{version} ({id}) is yanked on Ember, and a mirror gets no yanked version"
+        )),
+        Some(_) => None,
+    };
+    if let Some(reason) = refusal {
+        return Err(Error::Mirror {
+            registry: "another registry".to_string(),
+            reason,
+        });
+    }
+    Ok(serde_json::json!({ "name": name, "version": version.to_string(), "target": id }))
 }
 
 /** sends each mirror archive that is made from the target `id`, after
@@ -492,7 +622,26 @@ fn next_channel_version(
     channel: &str,
     published: &[semver::Version],
 ) -> semver::Version {
-    let highest = published
+    let highest = highest_channel_number(version, channel, published);
+    channel_version(version, channel, highest + 1)
+}
+
+/// `version` with the prerelease `<channel>.<number>`.
+fn channel_version(version: &semver::Version, channel: &str, number: u64) -> semver::Version {
+    let mut next = version.clone();
+    next.pre = semver::Prerelease::new(&format!("{channel}.{number}"))
+        .expect("a channel name is a prerelease identifier");
+    next
+}
+
+/** the highest `n` of a `<version>-<channel>.<n>` in `published`, and 0
+when it has none. */
+fn highest_channel_number(
+    version: &semver::Version,
+    channel: &str,
+    published: &[semver::Version],
+) -> u64 {
+    published
         .iter()
         .filter(|other| {
             (other.major, other.minor, other.patch) == (version.major, version.minor, version.patch)
@@ -507,11 +656,7 @@ fn next_channel_version(
                 .ok()
         })
         .max()
-        .unwrap_or(0);
-    let mut next = version.clone();
-    next.pre = semver::Prerelease::new(&format!("{channel}.{}", highest + 1))
-        .expect("a channel name is a prerelease identifier");
-    next
+        .unwrap_or(0)
 }
 
 /** the IDs of the targets that `selected` names, in manifest order, or of
@@ -714,6 +859,24 @@ fn publish_target(
     Ok(record)
 }
 
+/** the workspace that the members among the dependencies of `manifest`
+come from. None when no dependency names a member, or when the project is
+in no workspace. */
+fn member_workspace(manifest: &Manifest, project_dir: &Path) -> Result<Option<Workspace>, Error> {
+    if !manifest
+        .all_dependencies()
+        .chain(&manifest.peer_dependencies)
+        .any(|(_, dependency)| matches!(dependency, Dependency::Workspace { .. }))
+    {
+        return Ok(None);
+    }
+    if manifest.workspace_members().is_empty() {
+        workspace::containing(project_dir)
+    } else {
+        Workspace::open(project_dir).map(Some)
+    }
+}
+
 /** rewrites workspace deps into registry ones, pesde's conversion exactly.
 the requirement is the specifier's version type applied to the member's
 current on-disk version, `^` + `1.2.3` -> `^1.2.3`, and a full requirement
@@ -723,19 +886,7 @@ fn convert_workspace_dependencies(
     manifest: &mut Manifest,
     project_dir: &Path,
 ) -> Result<(), Error> {
-    if !manifest
-        .all_dependencies()
-        .chain(&manifest.peer_dependencies)
-        .any(|(_, dependency)| matches!(dependency, Dependency::Workspace { .. }))
-    {
-        return Ok(());
-    }
-
-    let workspace = if manifest.workspace_members().is_empty() {
-        workspace::containing(project_dir)?
-    } else {
-        Some(Workspace::open(project_dir)?)
-    };
+    let workspace = member_workspace(manifest, project_dir)?;
 
     for (alias, dependency) in manifest
         .dependencies

@@ -206,12 +206,12 @@ pub enum Error {
     #[error("Cannot mirror to {registry}: {reason}")]
     Mirror { registry: String, reason: String },
 
-    /// Ember has the version, and these mirror uploads failed.
+    /// Ember has the version, and these mirror uploads failed. `again` is the command that sends them again.
     #[error(
-        "The mirror publish failed for {}. Ember has the version; run `embr publish --mirrors-only` to send it to the mirrors again",
-        .0.join(", ")
+        "The mirror publish failed for {}. Ember has the version; run `{again}` to send it to the mirrors again",
+        .failed.join(", ")
     )]
-    MirrorFailed(Vec<String>),
+    MirrorFailed { failed: Vec<String>, again: String },
 
     #[error("No target has the ID '{id}'; the targets in ember.toml are {valid}")]
     UnknownTarget { id: String, valid: String },

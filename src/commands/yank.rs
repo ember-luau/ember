@@ -66,7 +66,7 @@ pub fn run(args: YankArgs) -> Result<(), Error> {
             None => vec![None],
         };
         if targets.is_empty() {
-            println!("{key} has no target for {what}");
+            println!("{what} owns no target on {key}");
             continue;
         }
         let token = mirror_net::token(registry)?;
@@ -91,11 +91,12 @@ pub fn run(args: YankArgs) -> Result<(), Error> {
 
 /** the mirrors of the package `name`, when the project in this folder is
 that package, with its targets. a yank can run in any folder, and only
-the package's own ember.toml says where its mirrors are. */
+the package's own ember.toml says where its mirrors are. a package that
+goes to no mirror, such as a private one, has none. */
 pub(crate) fn mirrors_of(name: &str) -> Result<(Vec<Target>, Vec<mirror::Registry>), Error> {
     match Manifest::load() {
         Ok(manifest) if manifest.name() == Some(name) => {
-            let registries = mirror::registries(&manifest)?;
+            let registries = mirror::holders(&manifest)?;
             Ok((manifest.targets().to_vec(), registries))
         }
         _ => Ok((Vec::new(), Vec::new())),
