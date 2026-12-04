@@ -1638,7 +1638,7 @@ fn flatten_once(dir: &Path) -> Result<(), Error> {
 }
 
 /// string at `keys` in one of the package's manifests, if the file exists, parses, and has it. missing is the normal case, so no errors here.
-fn toml_string(dir: &Path, file: &str, keys: &[&str]) -> Option<String> {
+pub(crate) fn toml_string(dir: &Path, file: &str, keys: &[&str]) -> Option<String> {
     let mut value: toml::Value = fs::read_to_string(dir.join(file)).ok()?.parse().ok()?;
     for key in keys {
         value = match value.get(key)? {
