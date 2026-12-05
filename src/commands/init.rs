@@ -91,13 +91,92 @@ fn environment_label(environment: Environment) -> &'static str {
 }
 
 /// the entry point a new package of this language starts from.
-fn default_main(language: Language) -> &'static str {
+fn default_main(language: Language) -> String {
     match language {
-        Language::Luau => "src/init.luau",
-        // `alloy build` and `loom build` write the Luau that publish ships
-        Language::Alloy => "out/init.luau",
-        Language::Loom => "dist/init.luau",
-        Language::Luwu => "src/init.luwu",
+        Language::Luau => "src/init.luau".to_string(),
+        /* `alloy build` writes the Luau that publish ships, under `[build]
+        out` of alloy.toml. a new folder has no alloy.toml until `alloy init`
+        runs at the end, and `build` is the out that it writes */
+        Language::Alloy => alloy_main(
+            crate::project::package::toml_string(Path::new("."), "alloy.toml", &["build", "out"])
+                .as_deref(),
+        ),
+        // `loom build` writes the Luau that publish ships
+        Language::Loom => "dist/init.luau".to_string(),
+        Language::Luwu => "src/init.luwu".to_string(),
+    }
+}
+
+/** the entry point of an Alloy package whose alloy.toml has `[build] out`
+of `out`. `build` without one. publish ships a relative path only, so an
+absolute `out` falls back to `build` too. */
+fn alloy_main(out: Option<&str>) -> String {
+    let out = out.unwrap_or("build").replace('\\', "/");
+    let out = out.trim_start_matches("./").trim_end_matches('/');
+    let out = if out.starts_with('/') || out.contains(':') {
+        "build"
+    } else {
+        out
+    };
+    match out {
+        "" | "." => "init.luau".to_string(),
+        out => format!("{out}/init.luau"),
+    }
+}
+
+/** whether Alloy already reads a configuration for `dir`: alloy.toml or
+`.config.aly` there or in a folder above, as Alloy looks for one. a new
+alloy.toml in `dir` would take over from it. */
+fn alloy_configured(dir: &Path) -> bool {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    dir.ancestors()
+        .any(|folder| folder.join("alloy.toml").exists() || folder.join(".config.aly").exists())
+}
+
+/** writes the files of `alloy init` into `dir` with `program`, the `alloy`
+on PATH. the installed Alloy writes its own alloy.toml and Luau
+configuration, so embr keeps no copy of them that can fall behind. a
+folder that Alloy already configures keeps that. Err is the note to print. */
+fn alloy_init(program: &Path, dir: &Path) -> Result<(), String> {
+    if alloy_configured(dir) {
+        return Ok(());
+    }
+    // with no stdin, `alloy init` asks nothing, also before `--non-interactive` existed
+    let status = std::process::Command::new(program)
+        .args(["init", "--non-interactive"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                "alloy is not on PATH; install it, then run `alloy init` to write alloy.toml"
+                    .to_string()
+            }
+            _ => format!("`alloy init` could not start ({error}); run it to write alloy.toml"),
+        })?;
+    if status.success() {
+        Ok(())
+    } else if dir.join("alloy.toml").exists() {
+        Err("`alloy init` stopped after it wrote alloy.toml; read its message above".to_string())
+    } else {
+        Err("`alloy init` failed; run it to write alloy.toml".to_string())
+    }
+}
+
+/** the last step of `embr init`, after the template and the preset: a
+manifest with an Alloy target gets the files of `alloy init`. */
+fn finish() {
+    // a manifest that does not parse gets its error from the next command
+    let Ok(manifest) = Manifest::load() else {
+        return;
+    };
+    if manifest
+        .targets()
+        .iter()
+        .any(|target| target.language == Language::Alloy)
+        && let Err(note) = alloy_init(Path::new("alloy"), Path::new("."))
+    {
+        eprintln!("note: {note}");
     }
 }
 
@@ -239,10 +318,11 @@ pub fn run(mut args: InitArgs) -> Result<(), Error> {
         println!("Nothing was written");
         return Ok(());
     }
-    match preset {
-        Some(preset) => preset::apply_to_new(manifest_path, &preset.spec, &preset.text),
-        None => Ok(()),
+    if let Some(preset) = preset {
+        preset::apply_to_new(manifest_path, &preset.spec, &preset.text)?;
     }
+    finish();
+    Ok(())
 }
 
 /// the preset of `embr init --preset`: how the person named it, and its text.
@@ -421,11 +501,12 @@ fn create_new(args: InitArgs, manifest_path: &Path, interactive: bool) -> Result
         LICENSES[0]
     };
 
+    let main_default = default_main(language);
     let main = ask(
         Text::new("main:")
             .with_help_message("Entry point of your package")
-            .with_default(default_main(language)),
-        Some(default_main(language)),
+            .with_default(&main_default),
+        Some(&main_default),
     )?;
 
     let package = Package {
@@ -775,7 +856,7 @@ mod tests {
         };
         for language in LANGUAGES {
             let environment = environment_choices(language)[0];
-            let main = Some(default_main(language).to_string());
+            let main = Some(default_main(language));
             let text =
                 toml::to_string(&package_manifest(package(), environment, language, main)).unwrap();
             let manifest: Manifest = toml::from_str(&text).unwrap();
@@ -786,7 +867,7 @@ mod tests {
                 (environment, language),
                 "{text}"
             );
-            assert_eq!(target.main.as_deref(), Some(default_main(language)));
+            assert_eq!(target.main, Some(default_main(language)));
         }
         // Alloy and Loom publish the Luau that their build writes
         assert!(default_main(Language::Alloy).ends_with(".luau"));
@@ -836,6 +917,64 @@ mod tests {
         assert!(text.contains("environment = \"portable\""), "{text}");
         let manifest: Manifest = toml::from_str(&text).unwrap();
         assert_eq!(manifest.target().unwrap().environment, Environment::Luau);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_alloy_project_gets_the_files_of_alloy_init() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join("embr-test-init-alloy");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // stands in for `alloy`: it writes alloy.toml and says how it ran
+        let fake = base.join("alloy");
+        std::fs::write(&fake, "#!/bin/sh\necho \"$@\" > alloy.toml\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = base.join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(alloy_init(&fake, &dir), Ok(()));
+        let written = std::fs::read_to_string(dir.join("alloy.toml")).unwrap();
+        assert_eq!(written.trim(), "init --non-interactive");
+        // an alloy.toml that exists stays: `false` would fail if it ran
+        assert_eq!(alloy_init(Path::new("false"), &dir), Ok(()));
+
+        // `.config.aly`, here or in a folder above, is Alloy's configuration too
+        let aly = base.join("aly");
+        std::fs::create_dir_all(aly.join("member")).unwrap();
+        std::fs::write(aly.join(".config.aly"), "return {}\n").unwrap();
+        assert_eq!(alloy_init(Path::new("false"), &aly), Ok(()));
+        assert_eq!(alloy_init(Path::new("false"), &aly.join("member")), Ok(()));
+
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(
+            alloy_init(Path::new("false"), &empty)
+                .unwrap_err()
+                .contains("failed")
+        );
+        assert!(
+            alloy_init(Path::new("embr-test-no-alloy"), &empty)
+                .unwrap_err()
+                .contains("PATH")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_alloy_package_starts_from_the_out_of_alloy_toml() {
+        for (out, main) in [
+            (None, "build/init.luau"),
+            (Some("build"), "build/init.luau"),
+            (Some("./dist/"), "dist/init.luau"),
+            (Some("out\\lib\\"), "out/lib/init.luau"),
+            (Some("./"), "init.luau"),
+            (Some(""), "init.luau"),
+            (Some("/abs/out"), "build/init.luau"),
+            (Some("C:\\out"), "build/init.luau"),
+        ] {
+            assert_eq!(alloy_main(out), main, "{out:?}");
+        }
     }
 
     #[test]
