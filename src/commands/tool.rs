@@ -67,6 +67,16 @@ pub enum ToolCommand {
         dry_run: bool,
     },
 
+    /// Yank a version of your Ember tool, so new installs skip it
+    Yank {
+        /// The version to yank, as scope/name@version
+        version: String,
+
+        /// Restore a yanked version
+        #[arg(long)]
+        undo: bool,
+    },
+
     /// Remove a tool from the current project
     Remove {
         /// Name of the tool
@@ -128,6 +138,7 @@ pub fn run(command: ToolCommand) -> Result<(), Error> {
                 tools::ember::plan(&manifest, &files, version, notes.as_deref(), prerelease)?;
             publish(&plan, dry_run)
         }
+        ToolCommand::Yank { version, undo } => yank(&version, undo),
         ToolCommand::Remove { name, global } => remove(name, global),
         ToolCommand::Update => update(),
         ToolCommand::Delete { name, version } => delete(name, version),
@@ -632,6 +643,39 @@ fn list(json: bool) -> Result<(), Error> {
         ui::print_success(&format!("{name}@{versions}"));
     }
 
+    Ok(())
+}
+
+/** marks a version of an Ember tool so `tool add` and `tool update` skip
+it. its files stay, and a manifest that pins it keeps installing it. */
+fn yank(spec: &str, undo: bool) -> Result<(), Error> {
+    let bare = spec.strip_prefix(EMBER_PREFIX).unwrap_or(spec);
+    let (name, version) = bare
+        .split_once('@')
+        .ok_or_else(|| Error::YankSpec(spec.to_string()))?;
+    split_package_name(name)?;
+    let version = Version::parse(version.trim_start_matches('v'))?;
+    let path = format!("/v1/tools/{name}/versions/{version}/yank");
+    let method = if undo { "DELETE" } else { "PUT" };
+    crate::commands::yank::as_owner(|token| {
+        ui::with_spinner("Contacting the registry", || {
+            registry::owner_call(
+                &registry::api_url(),
+                token,
+                "tool yank",
+                method,
+                &path,
+                None,
+                None,
+            )
+        })
+    })?;
+    if undo {
+        ui::print_success(&format!("Restored {name}@{version}"));
+    } else {
+        ui::print_success(&format!("Yanked {name}@{version}"));
+        println!("New installs skip it. Manifests that pin it keep it.");
+    }
     Ok(())
 }
 

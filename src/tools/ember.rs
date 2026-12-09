@@ -67,6 +67,9 @@ struct Version {
     version: String,
     #[serde(default)]
     prerelease: bool,
+    /// a new install skips it. an older API sends none.
+    #[serde(default)]
+    yanked: bool,
     #[serde(default)]
     assets: Vec<EmberAsset>,
 }
@@ -107,6 +110,9 @@ fn release_at(api: &str, name: &str, version: Option<&str>) -> Result<Release, E
         None => latest(&tool.versions)
             .ok_or_else(|| Error::NoReleases(format!("{EMBER_PREFIX}{name}")))?,
     };
+    if picked.yanked {
+        eprintln!("warning: {name}@{} is yanked", picked.version);
+    }
     Ok(Release {
         tag_name: picked.version.clone(),
         assets: picked
@@ -122,13 +128,13 @@ fn release_at(api: &str, name: &str, version: Option<&str>) -> Result<Release, E
     })
 }
 
-/** the API's `latest`: the newest version by semver that is not a
-prerelease, else the newest prerelease. */
+/** the newest version by semver that is not a prerelease, else the newest
+prerelease. a yanked version never counts, as with a yanked package. */
 fn latest(versions: &[Version]) -> Option<&Version> {
     let newest = |prerelease: bool| {
         versions
             .iter()
-            .filter(|found| found.prerelease == prerelease)
+            .filter(|found| found.prerelease == prerelease && !found.yanked)
             .filter_map(|found| Some((semver::Version::parse(&found.version).ok()?, found)))
             .max_by(|a, b| a.0.cmp(&b.0))
             .map(|(_, found)| found)
@@ -435,6 +441,7 @@ mod tests {
         Version {
             version: version.to_string(),
             prerelease,
+            yanked: false,
             assets: Vec::new(),
         }
     }
@@ -453,6 +460,14 @@ mod tests {
         let versions = [version("1.0.0-rc.1", true), version("1.0.0-rc.2", true)];
         assert_eq!(picked(&versions).as_deref(), Some("1.0.0-rc.2"));
         assert_eq!(picked(&[]), None);
+        // a yanked version never counts, not even as the last one left
+        let yanked = Version {
+            yanked: true,
+            ..version("2.1.0", false)
+        };
+        let versions = [version("2.0.0", false), yanked];
+        assert_eq!(picked(&versions).as_deref(), Some("2.0.0"));
+        assert_eq!(picked(&versions[1..]), None);
     }
 
     #[test]
